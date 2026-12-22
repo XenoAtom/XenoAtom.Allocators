@@ -308,6 +308,60 @@ public class TlsfAllocatorTests
         }
     }
 
+    /// <summary>
+    /// Once it has a new chunk, the allocator must not need managed memory: an <see cref="OutOfMemoryException"/> would leave this chunk without the allocation.
+    /// </summary>
+    [TestMethod]
+    [DataRow(8192u, 64u, DisplayName = "The whole chunk")]
+    [DataRow(4160u, 64u, DisplayName = "The chunk is split in 2 blocks")]
+    [DataRow(4096u, 4096u, DisplayName = "The chunk is split in 3 blocks, with the padding")]
+    public void DoesNotAllocateManagedMemoryAfterANewChunk(uint size, uint alignment)
+    {
+        Run(0); // JIT
+        for (uint preAllocatedBlockCount = 0; preAllocatedBlockCount < 8; preAllocatedBlockCount++)
+        {
+            Run(preAllocatedBlockCount);
+        }
+
+        // Each allocation needs a new chunk, while the array of blocks grows several times
+        void Run(uint preAllocatedBlockCount)
+        {
+            const int Count = 100;
+            var chunkAllocator = new MeasuringChunkAllocator();
+            var tlsf = new TlsfAllocator(chunkAllocator, new TlsfAllocatorConfig { Alignment = Alignment, PreAllocatedAvailableBlockCount = preAllocatedBlockCount });
+            var allocated = 0L;
+            for (int i = 0; i < Count; i++)
+            {
+                tlsf.Allocate(size, alignment);
+                allocated += GC.GetAllocatedBytesForCurrentThread() - chunkAllocator.AllocatedBytes;
+            }
+            Assert.AreEqual(Count, tlsf.Chunks.Length);
+            Assert.AreEqual(0, allocated, $"With {preAllocatedBlockCount} blocks allocated before");
+            TlsfAllocatorChecker.Check(tlsf, Alignment);
+        }
+    }
+
+    /// <summary>
+    /// Chunks of 8192 bytes, aligned to 64 bytes only.
+    /// </summary>
+    private sealed class MeasuringChunkAllocator : IMemoryChunkAllocator
+    {
+        private ulong _nextId;
+
+        /// <summary>The managed memory allocated by the thread when the last chunk was returned.</summary>
+        public long AllocatedBytes { get; private set; }
+
+        public bool TryAllocateChunk(MemorySize minSize, out MemoryChunk chunk)
+        {
+            chunk = new MemoryChunk(_nextId, (_nextId << 16) + 64, 8192);
+            _nextId++;
+            AllocatedBytes = GC.GetAllocatedBytesForCurrentThread();
+            return true;
+        }
+
+        public void FreeChunk(MemoryChunkId chunk) => Assert.Fail("The chunk is large enough");
+    }
+
     private sealed class NoAllocationChunkAllocator : IMemoryChunkAllocator
     {
         public bool TryAllocateChunk(MemorySize minSize, out MemoryChunk chunk)

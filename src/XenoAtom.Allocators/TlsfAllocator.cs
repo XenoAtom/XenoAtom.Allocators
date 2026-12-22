@@ -177,12 +177,7 @@ public sealed unsafe class TlsfAllocator
 
         // Get the new blocks before any change and before the references, as the array of blocks might grow: one for the padding, one for the rest
         var padding = GetPadding(GetBlockAt(freeBlockIndex), alignment);
-        var newBlockCount = (padding != 0 ? 1 : 0) + (GetBlockAt(freeBlockIndex).Size - padding != blockSize ? 1 : 0);
-        for (var index = _indexToFirstAvailableBlock; newBlockCount > 0 && index >= 0; index = GetBlockAt(index).FreeLink.Next)
-        {
-            newBlockCount--;
-        }
-        ReserveBlocks(newBlockCount);
+        ReserveAvailableBlocks((padding != 0 ? 1 : 0) + (GetBlockAt(freeBlockIndex).Size - padding != blockSize ? 1 : 0));
         var paddingBlockIndex = padding != 0 ? GetNextAvailableBlockIndex() : -1;
 
         ref var blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
@@ -690,6 +685,20 @@ public sealed unsafe class TlsfAllocator
         ReserveBlocks(1);
         return _blockCount++;
     }
+
+    /// <summary>
+    /// Makes sure that the next blocks can be taken without growing the array. The references to the blocks are no longer valid after this call.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ReserveAvailableBlocks(int count)
+    {
+        for (var index = _indexToFirstAvailableBlock; count > 0 && index >= 0; index = GetBlockAt(index).FreeLink.Next)
+        {
+            count--;
+        }
+        ReserveBlocks(count);
+    }
+
     /// <summary>
     /// Makes sure that the array can contain more blocks. The references to the blocks are no longer valid after this call.
     /// </summary>
@@ -875,12 +884,10 @@ public sealed unsafe class TlsfAllocator
     /// <returns>The index of the free block, which is the first of its bin, or -1 if there is no memory.</returns>
     private int AllocateChunk(uint size, uint alignment)
     {
-        // Get the room for the chunk and its block first, so that nothing can fail once the chunk is allocated
+        // Get the room for the chunk and its blocks first, so that nothing can fail once the chunk is allocated:
+        // the caller splits the chunk in an allocation, the rest, and the padding if the alignment is above the one of this allocator
         _chunks.Capacity = _chunks.Count + 1;
-        if (_indexToFirstAvailableBlock < 0)
-        {
-            ReserveBlocks(1);
-        }
+        ReserveAvailableBlocks(alignment > _alignment ? 3 : 2);
 
         var minSize = size;
         MemoryChunk chunk;
