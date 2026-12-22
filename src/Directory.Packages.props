@@ -10,9 +10,7 @@
     <PackageVersion Include="MSTest" Version="4.5.3" />
     <!-- Replaces the vulnerable version that MSTest brings to the net8.0 tests -->
     <PackageVersion Include="System.Text.Json" Version="10.0.16" />
-    <!-- Verify 33 is no longer under the MIT license: its build asks to sponsor it or to claim an exemption -->
-    <PackageVersion Include="Verify.DiffPlex" Version="3.3.1" />
-    <PackageVersion Include="Verify.MSTest" Version="32.0.1" />
+    <PackageVersion Include="Verify.MSTest" Version="33.9.4" />
     <PackageVersion Include="XenoAtom.Collections" Version="1.3.0" />
   </ItemGroup>
 </Project>
