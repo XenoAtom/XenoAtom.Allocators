@@ -7,7 +7,11 @@
 - [Advanced usage](#advanced-usage)
   - [Customizing the alignment](#customizing-the-alignment)
   - [Custom memory chunk allocator](#custom-memory-chunk-allocator)
+  - [Releasing the empty chunks](#releasing-the-empty-chunks)
   - [Resetting the allocator](#resetting-the-allocator)
+  - [How a free block is chosen](#how-a-free-block-is-chosen)
+  - [Managed memory](#managed-memory)
+  - [Threads](#threads)
 
 ## Overview
 
@@ -28,28 +32,29 @@ For example:
 /// </summary>
 public unsafe class BasicChunkAllocator : IMemoryChunkAllocator
 {
-    private readonly Dictionary<int, MemoryChunk> _chunks = new Dictionary<int, MemoryChunk>();
-    private const int ChunkSize = 65536;
-        
+    private readonly Dictionary<ulong, MemoryChunk> _chunks = new();
+    private ulong _nextId;
+    private const uint ChunkSize = 65536;
+
     public bool TryAllocateChunk(MemorySize minSize, out MemoryChunk chunk)
     {
-        var blockSize = (uint)Math.Max(ChunkSize, (int)minSize.Value);
-        var address = NativeMemory.AlignedAlloc(blockSize, 64);
-        chunk = new MemoryChunk((ulong)_chunks.Count, (ulong)address, blockSize);
-        _chunks.Add(_chunks.Count, chunk);
+        var size = Math.Max(ChunkSize, minSize.Value);
+        // Use the alignment of the TLSF allocator
+        var address = NativeMemory.AlignedAlloc(size, 64);
+        chunk = new MemoryChunk(_nextId++, (ulong)address, size);
+        _chunks.Add(chunk.Id, chunk);
         return true;
     }
 
     public void FreeChunk(MemoryChunkId chunkId)
     {
-        var index = (int)chunkId.Value;
-        var chunk = _chunks[index];
-        NativeMemory.AlignedFree((void*)(ulong)chunk.BaseAddress);
-        _chunks.Remove(index);
+        if (_chunks.Remove(chunkId, out var chunk))
+        {
+            NativeMemory.AlignedFree((void*)(ulong)chunk.BaseAddress);
+        }
     }
 }
 ```
-
 Then you can create a TLSF allocator with this chunk allocator:
 
 ```csharp
@@ -67,9 +72,18 @@ You can allocate memory using the `Allocate` method:
 var allocation = allocator.Allocate(128);
 ```
 
-The `Allocate` method returns an `TlsfAllocation` structure that represents the allocated memory. 
+The size is rounded up to the alignment of the allocator (64 bytes by default), and a size of 0 gives a block of the size of the alignment. `Allocate` throws an `OutOfMemoryException` when there is no memory. `TryAllocate` returns `false` instead:
 
-A TlsfAllocation has the following properties, with Address and Size representing the address and size of the allocated block:
+```csharp
+if (allocator.TryAllocate(128, out var allocation))
+{
+    // ...
+}
+```
+
+Both methods return a `TlsfAllocation` structure that represents the allocated memory.
+
+A `TlsfAllocation` has the following fields, with `Address` and `Size` representing the address and size of the allocated block:
 
 ```csharp
 public readonly record struct TlsfAllocation
@@ -78,6 +92,11 @@ public readonly record struct TlsfAllocation
     /// Gets the index of the block allocated (used internally by the allocator).
     /// </summary>
     public readonly TlsfAllocationToken Token;
+
+    /// <summary>
+    /// Gets the chunk id of this allocated block belongs to.
+    /// </summary>
+    public readonly MemoryChunkId ChunkId;
 
     /// <summary>
     /// Gets the address of the allocated block.
@@ -102,6 +121,11 @@ allocator.Free(allocation.Token);
 // allocator.Free(allocation);
 ```
 
+`Free` throws an `ArgumentException` when the token is not the one of a current allocation.
+
+> [!WARNING]
+> The tokens are reused and do not identify their allocator. Freeing a token twice, or a token of another allocator, can free another allocation instead of throwing.
+
 [:top:](#xenoatomallocators-user-guide)
 ## Advanced usage
 
@@ -113,12 +137,32 @@ You can customize the alignment of the allocator by providing a different alignm
 var allocator = new TlsfAllocator(chunkAllocator, 128);
 ```
 
+The alignment is a power of 2 and applies to all the allocations: their address and their size are multiples of it. The minimum is 64 bytes. For allocations that need a large alignment, use another allocator instead of a large alignment for all of them.
+
 [:top:](#xenoatomallocators-user-guide)
 ### Custom memory chunk allocator
 
 The chunk allocator can be customized to use different memory sources (e.g., native memory, managed memory, custom memory like GPU, etc.). 
 
-It can also the faked with no allocations (as done in the tests) to simulate the behavior of the allocator without actually allocating memory.
+It can also be faked with no allocations (as done in the tests) to simulate the behavior of the allocator without actually allocating memory.
+
+What the allocator expects from `IMemoryChunkAllocator`:
+
+- `TryAllocateChunk` returns a chunk of at least `minSize` bytes, with an identifier that no other live chunk has. Its size does not have to be a power of 2.
+- The address of the chunk should be a multiple of the alignment of the allocator. Otherwise, the beginning of the chunk is not used. If the rest is too small, the chunk is freed, and `TryAllocateChunk` is called again once with a size that has room for the alignment.
+- It returns `false` when there is no memory: `TryAllocate` then returns `false`, and `Allocate` throws an `OutOfMemoryException`. It can also throw its own exception, which goes to the caller. The allocator can still be used in both cases.
+- It does not use the allocator that calls it.
+
+[:top:](#xenoatomallocators-user-guide)
+### Releasing the empty chunks
+
+The allocator keeps the chunks that have no more allocation, to use them again. Call `ReleaseEmptyChunks` to give them back, for example after a peak:
+
+```csharp
+int count = allocator.ReleaseEmptyChunks();
+```
+
+It calls `IMemoryChunkAllocator.FreeChunk` for each empty chunk and returns their number. The other allocations stay valid. The property `Chunks` gives the state of each chunk (`UsedBlockCount`, `TotalAllocated`...), to decide when to call it.
 
 [:top:](#xenoatomallocators-user-guide)
 ### Resetting the allocator
@@ -129,6 +173,39 @@ You can reset the allocator to its initial state by calling the `Reset` method:
 allocator.Reset();
 ```
 
-It will free all the memory chunks by calling `IMemoryChunkAllocator.FreeChunk` for each allocated chunk and reset the allocator to its initial state.
+It will free all the memory chunks by calling `IMemoryChunkAllocator.FreeChunk` for each allocated chunk and reset the allocator to its initial state. The allocations made before are no longer valid.
+
+[:top:](#xenoatomallocators-user-guide)
+### How a free block is chosen
+
+The free blocks are in lists, one per range of sizes (a bin): a bin per 64 bytes for the sizes below 1 KB, then 16 bins per power of 2. To allocate a size, the allocator uses:
+
+1. the first block of the bin of this size, if it is large enough,
+2. otherwise the first block of the next bin that is not empty, where all the blocks are large enough,
+3. otherwise any block of the bin of this size that is large enough,
+4. otherwise a new chunk.
+
+The steps 1 and 2 and `Free` take a constant time. The step 3 goes through the free blocks of one bin, only when the allocator would otherwise need a new chunk. A free block is always merged with its free neighbors.
+
+The benchmark project measures the memory that this takes for a few patterns: `dotnet run -c Release -- fragmentation` in `src/XenoAtom.Allocators.Bench`.
+
+[:top:](#xenoatomallocators-user-guide)
+### Managed memory
+
+The allocator never reads or writes the memory of the chunks. It keeps 32 bytes of managed memory per block (an allocation or a free range of memory) in an array that doubles its size when it is full. To avoid this growth, give the expected numbers of chunks and blocks:
+
+```csharp
+var allocator = new TlsfAllocator(chunkAllocator, new TlsfAllocatorConfig()
+{
+    Alignment = 64,
+    PreAllocatedChunkCount = 16,
+    PreAllocatedAvailableBlockCount = 4096
+});
+```
+
+[:top:](#xenoatomallocators-user-guide)
+### Threads
+
+The allocator is not thread safe: use one allocator per thread, or a lock.
 
 [:top:](#xenoatomallocators-user-guide)
