@@ -323,6 +323,52 @@ public sealed unsafe class TlsfAllocator
     }
 
     /// <summary>
+    /// Frees the chunks that have no allocation, by calling <see cref="IMemoryChunkAllocator.FreeChunk"/> for each of them.
+    /// </summary>
+    /// <returns>The number of chunks freed.</returns>
+    /// <remarks>
+    /// The allocator never frees a chunk by itself, except with <see cref="Reset"/>: call this method when the memory should be given back, for example after a peak.
+    /// The allocations and their tokens stay valid, but the order of <see cref="Chunks"/> can change.
+    /// If <see cref="IMemoryChunkAllocator.FreeChunk"/> throws an exception, its chunk is no longer part of this allocator, and the next empty chunks are not freed.
+    /// </remarks>
+    public int ReleaseEmptyChunks()
+    {
+        var count = 0;
+        for (int i = _chunks.Count - 1; i >= 0; i--)
+        {
+            ref var chunk = ref _chunks.UnsafeGetRefAt(i);
+            if (chunk.UsedBlockCount != 0)
+            {
+                continue;
+            }
+
+            // The free blocks are always merged, so an empty chunk is a single free block
+            var chunkId = chunk.Info.Id;
+            var blockIndex = chunk.FirstBlockInPhysicalOrder;
+            ref var blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+            ref var block = ref GetBlockAt(ref blocks, blockIndex);
+            Debug.Assert(!block.IsUsed && block.PhysicalLink.Next < 0);
+            RemoveBlockFromFreeList(ref blocks, ref block, GetBin(block.Size));
+            MarkBlockAsAvailable(ref block, blockIndex);
+
+            // The last chunk, which is not empty, takes the place of this one
+            var lastChunk = _chunks.RemoveLast();
+            if (i < _chunks.Count)
+            {
+                _chunks.UnsafeGetRefAt(i) = lastChunk;
+                for (var index = lastChunk.FirstBlockInPhysicalOrder; index >= 0; index = GetBlockAt(ref blocks, index).PhysicalLink.Next)
+                {
+                    GetBlockAt(ref blocks, index).ChunkIndex = (uint)i;
+                }
+            }
+
+            _context.FreeChunk(chunkId);
+            count++;
+        }
+        return count;
+    }
+
+    /// <summary>
     /// Free all the chunks allocated by this allocator and reset all the internal state.
     /// </summary>
     /// <remarks>

@@ -199,6 +199,63 @@ public class TlsfAllocatorTests
         TlsfAllocatorChecker.Check(tlsf, Alignment);
     }
 
+    [TestMethod]
+    public void ReleaseEmptyChunks()
+    {
+        var chunkAllocator = new TestChunkAllocator(1024);
+        var tlsf = new TlsfAllocator(chunkAllocator, Alignment);
+        Assert.AreEqual(0, tlsf.ReleaseEmptyChunks());
+
+        // Chunks 0 to 5, with two allocations each
+        var allocations = Enumerable.Range(0, 12).Select(_ => tlsf.Allocate(512)).ToArray();
+        Assert.AreEqual(0, tlsf.ReleaseEmptyChunks());
+
+        // Empty chunks: 0, 3 and 5. The chunk 1 is half used.
+        foreach (var index in new[] { 0, 1, 6, 7, 10, 11, 2 })
+        {
+            tlsf.Free(allocations[index]);
+        }
+        Assert.AreEqual(3, tlsf.ReleaseEmptyChunks());
+        CollectionAssert.AreEquivalent(new ulong[] { 1, 2, 4 }, chunkAllocator.Live.Keys);
+        CollectionAssert.AreEquivalent(new ulong[] { 1, 2, 4 }, tlsf.Chunks.ToArray().Select(x => x.Info.Id.Value).ToArray());
+        TlsfAllocatorChecker.Check(tlsf, Alignment);
+        Assert.AreEqual(0, tlsf.ReleaseEmptyChunks());
+
+        // The other allocations are still valid
+        foreach (var index in new[] { 3, 4, 5, 8, 9 })
+        {
+            tlsf.Free(allocations[index]);
+            TlsfAllocatorChecker.Check(tlsf, Alignment);
+        }
+        Assert.AreEqual(3, tlsf.ReleaseEmptyChunks());
+        Assert.IsEmpty(chunkAllocator.Live);
+        Assert.AreEqual(0, tlsf.Chunks.Length);
+
+        Assert.AreEqual(1024u, tlsf.Allocate(1024).Size.Value);
+        TlsfAllocatorChecker.Check(tlsf, Alignment);
+    }
+
+    [TestMethod]
+    public void ReleaseEmptyChunksWhenTheChunkAllocatorThrows()
+    {
+        var chunkAllocator = new TestChunkAllocator(1024);
+        var tlsf = new TlsfAllocator(chunkAllocator, Alignment);
+        var allocations = Enumerable.Range(0, 3).Select(_ => tlsf.Allocate(1024)).ToArray();
+        tlsf.Free(allocations[0]);
+        tlsf.Free(allocations[1]);
+
+        chunkAllocator.Freeing = _ => throw new IOException();
+        Assert.ThrowsExactly<IOException>(() => tlsf.ReleaseEmptyChunks());
+        Assert.AreEqual(2, tlsf.Chunks.Length);
+        TlsfAllocatorChecker.Check(tlsf, Alignment);
+
+        chunkAllocator.Freeing = null;
+        Assert.AreEqual(1, tlsf.ReleaseEmptyChunks());
+        TlsfAllocatorChecker.Check(tlsf, Alignment);
+        tlsf.Free(allocations[2]);
+        TlsfAllocatorChecker.Check(tlsf, Alignment);
+    }
+
     internal static void CheckInsideChunk(TestChunkAllocator chunkAllocator, in TlsfAllocation allocation)
     {
         var chunk = chunkAllocator.Live[allocation.ChunkId];

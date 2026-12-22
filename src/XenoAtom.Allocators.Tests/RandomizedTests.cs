@@ -53,6 +53,14 @@ public class RandomizedTests
                 live.RemoveAt(live.Count - 1);
             }
 
+            if (i % 500 == 499)
+            {
+                var emptyCount = tlsf.Chunks.ToArray().Count(x => x.UsedBlockCount == 0);
+                Assert.AreEqual(emptyCount, tlsf.ReleaseEmptyChunks());
+                Assert.AreEqual(live.Select(x => x.ChunkId).Distinct().Count(), tlsf.Chunks.Length);
+                Check();
+            }
+
             if (i % 97 == 0) Check();
             if (i % 9000 == 8999)
             {
