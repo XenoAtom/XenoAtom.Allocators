@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using XenoAtom.Collections;
@@ -69,6 +70,7 @@ public sealed unsafe class TlsfAllocator
     public TlsfAllocator(IMemoryChunkAllocator context, in TlsfAllocatorConfig config)
     {
         Debug.Assert(sizeof(Block) == 32);
+        ArgumentNullException.ThrowIfNull(context);
 
         var alignment = config.Alignment;
         if (!BitOperations.IsPow2(alignment))
@@ -111,7 +113,18 @@ public sealed unsafe class TlsfAllocator
     public bool TryAllocate(MemorySize size, out TlsfAllocation allocation)
     {
         // We align the size to the alignment (so free blocks are always aligned)
+        var requestedSize = size;
         size = AlignHelper.AlignUp(size, _alignment);
+        if (size == 0)
+        {
+            if (requestedSize != 0)
+            {
+                // The size rounded up is above the maximum
+                allocation = default;
+                return false;
+            }
+            size = _alignment;
+        }
 
         var firstLevelIndex = Mapping(size, out int secondLevelIndex);
 
@@ -288,15 +301,24 @@ public sealed unsafe class TlsfAllocator
     /// </summary>
     public void Reset()
     {
+        ExceptionDispatchInfo? exception = null;
         for (int i = 0; i < _chunks.Count; i++)
         {
-            _context.FreeChunk(_chunks[i].Info.Id);
+            try
+            {
+                _context.FreeChunk(_chunks[i].Info.Id);
+            }
+            catch (Exception ex)
+            {
+                exception ??= ExceptionDispatchInfo.Capture(ex);
+            }
         }
         _chunks.Clear();
         _blockCount = 0;
         _indexToFirstAvailableBlock = -1;
         _bins = default;
         _bins.Initialize();
+        exception?.Throw();
     }
 
     /// <summary>
@@ -609,12 +631,36 @@ public sealed unsafe class TlsfAllocator
 
     private ref Block TryAllocateChunk(uint size, out int firstLevelIndex, out int secondLevelIndex, out int blockIndex)
     {
-        if (!_context.TryAllocateChunk(new(size), out var localChunk))
+        firstLevelIndex = -1;
+        secondLevelIndex = -1;
+        blockIndex = -1;
+
+        var minSize = size;
+        MemoryChunk localChunk;
+        uint offset;
+        uint freeSize;
+        while (true)
         {
-            firstLevelIndex = -1;
-            secondLevelIndex = -1;
-            blockIndex = -1;
-            return ref Unsafe.NullRef<Block>();
+            if (!_context.TryAllocateChunk(new(minSize), out localChunk))
+            {
+                return ref Unsafe.NullRef<Block>();
+            }
+
+            // We align the start and the size of the block to the alignment (so free blocks are always aligned)
+            offset = AlignHelper.AlignUpOffset(localChunk.BaseAddress, _alignment);
+            freeSize = localChunk.Size > offset ? (localChunk.Size - offset) & ~(_alignment - 1) : 0;
+            if (freeSize >= size)
+            {
+                break;
+            }
+
+            // The chunk can't contain the block. If this is because its address is not aligned, ask once for the room that the alignment needs.
+            _context.FreeChunk(localChunk.Id);
+            if (offset == 0 || minSize != size)
+            {
+                return ref Unsafe.NullRef<Block>();
+            }
+            minSize = size + (_alignment - 1);
         }
 
         int chunkIndex = _chunks.Count;
@@ -627,17 +673,15 @@ public sealed unsafe class TlsfAllocator
         chunkEntry.FirstBlockInPhysicalOrder = blockIndex;
         chunk = localChunk;
 
-        Debug.Assert(BitOperations.IsPow2(chunk.Size));
         ref var block = ref GetOrCreateBlockAt(blockIndex);
         block.ChunkIndex = (uint)chunkIndex;
-        // We align the offset to the alignment (so free blocks are always aligned)
-        block.OffsetIntoChunk = AlignHelper.AlignUpOffset(chunk.BaseAddress, _alignment);
-        block.Size = chunk.Size - block.OffsetIntoChunk;
+        block.OffsetIntoChunk = offset;
+        block.Size = freeSize;
         block.IsUsed = false;
         block.FreeLink = BlockLinks.Undefined;
         block.PhysicalLink = BlockLinks.Undefined;
 
-        firstLevelIndex = Mapping(chunk.Size, out secondLevelIndex);
+        firstLevelIndex = Mapping(freeSize, out secondLevelIndex);
         InsertBlockIntoFreeList(ref block, blockIndex, firstLevelIndex, secondLevelIndex);
         return ref block;
     }
