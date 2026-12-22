@@ -10,7 +10,7 @@ namespace XenoAtom.Allocators;
 public readonly record struct TlsfAllocatorConfig()
 {
     /// <summary>
-    /// Gets or sets the minimum size/alignment of an allocation.
+    /// Gets or sets the minimum size/alignment of an allocation. An allocation can request a larger alignment.
     /// </summary>
     public uint Alignment { get; init; } = 64;
 

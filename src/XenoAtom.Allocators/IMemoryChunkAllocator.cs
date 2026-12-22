@@ -16,8 +16,9 @@ public interface IMemoryChunkAllocator
     /// Allocates a new chunk of memory.
     /// </summary>
     /// <remarks>
-    /// The address of the chunk should be a multiple of the alignment of the <see cref="TlsfAllocator"/>. Otherwise the beginning of the chunk is not used, and if the rest is too small,
-    /// the chunk is freed and this method is called again, once, with a size that has room for the alignment.
+    /// The address of the chunk should be a multiple of the alignment of the <see cref="TlsfAllocator"/>. Otherwise the beginning of the chunk is not used.
+    /// If the chunk cannot contain the allocation because its address does not have the necessary alignment (of the allocator, or of the allocation if it is larger),
+    /// the chunk is freed. This method is then called again, at most once, with a size that has room for the alignment, unless this size is above the maximum of 4 GB.
     /// </remarks>
     /// <param name="minSize">The minimum size. Usually the size returned by an allocator can be much bigger.</param>
     /// <param name="chunk">The allocated memory chunk. Its identifier must be different from the ones of the other chunks that are not freed.</param>

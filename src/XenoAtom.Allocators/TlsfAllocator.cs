@@ -26,7 +26,7 @@ namespace XenoAtom.Allocators;
 /// but use a backend allocator to allocate chunks of memory. It is agnostic of the backend allocator (that can allocate memory from RAM or GPU memory...etc.).
 /// </summary>
 /// <remarks>
-/// The minimum alignment is 64 bytes. The memory overhead per allocation request is 32 bytes, in managed memory and not in the chunks.
+/// The minimum alignment is 64 bytes. The memory overhead is 32 bytes per block (an allocation or a free range of memory), in managed memory and not in the chunks.
 /// Note that this class is not thread safe and should be guarded by a lock if used in a multi-threaded environment.
 /// The rationale is that this allocator can be used with Thread Local Storage (TLS) buffers that are not shared between threads and don't need locking.
 /// </remarks>
@@ -118,10 +118,110 @@ public sealed unsafe class TlsfAllocator
     /// <returns><c>true</c> if the allocation was successful; otherwise <c>false</c>.</returns>
     /// <remarks>
     /// The allocation fails if the size rounded up to the alignment is not below 4 GB, or if no free block is large enough and the chunk allocator does not provide a chunk that can contain it.
-    /// It takes a constant time, except before asking for a new chunk: the free blocks whose size is close to the requested size are then checked one by one.
+    /// It takes a constant time, except when the array of blocks grows, and before asking for a new chunk: the free blocks whose size is close to the requested size are then checked one by one.
     /// </remarks>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public bool TryAllocate(MemorySize size, out TlsfAllocation allocation) => TryAllocateCore(size.Value, out allocation);
+
+    /// <summary>
+    /// Allocate a block of memory of the specified size, with an address that is a multiple of the specified alignment.
+    /// </summary>
+    /// <param name="size">The requested size</param>
+    /// <param name="alignment">The alignment of the address, a power of 2. Below the alignment of this allocator, it is the same as <see cref="Allocate(uint)"/>.</param>
+    /// <returns>An allocation with the requested size rounded up to the alignment of this allocator, and not to <paramref name="alignment"/>. A size of 0 is rounded up to the alignment of this allocator too.</returns>
+    /// <exception cref="ArgumentException">If <paramref name="alignment"/> is not a power of 2.</exception>
+    /// <exception cref="OutOfMemoryException">If the allocation failed.</exception>
+    public TlsfAllocation Allocate(uint size, uint alignment)
+    {
+        if (!TryAllocate(size, alignment, out var allocation))
+        {
+            ThrowOutOfMemory(size, alignment);
+        }
+        return allocation;
+    }
+
+    /// <summary>
+    /// Tries to allocate a block of memory of the specified size, with an address that is a multiple of the specified alignment.
+    /// </summary>
+    /// <param name="size">The requested size</param>
+    /// <param name="alignment">The alignment of the address, a power of 2. Below the alignment of this allocator, it is the same as <see cref="TryAllocate(MemorySize, out TlsfAllocation)"/>.</param>
+    /// <param name="allocation">An allocation with the requested size rounded up to the alignment of this allocator, and not to <paramref name="alignment"/>, if the result of this function is <c>true</c>. A size of 0 is rounded up to the alignment of this allocator too.</param>
+    /// <returns><c>true</c> if the allocation was successful; otherwise <c>false</c>.</returns>
+    /// <exception cref="ArgumentException">If <paramref name="alignment"/> is not a power of 2.</exception>
+    /// <remarks>
+    /// The memory skipped to align the address stays free for other allocations.
+    /// The allocation fails if the size rounded up to the alignment of this allocator is not below 4 GB, or if no free block can contain it at an aligned address and the chunk allocator does not provide a chunk that can.
+    /// It takes a constant time, except when the array of blocks grows, and before asking for a new chunk: the free blocks that are large enough for the size, but maybe not for the alignment, are then checked one by one.
+    /// </remarks>
+    public bool TryAllocate(MemorySize size, uint alignment, out TlsfAllocation allocation)
+    {
+        if (!BitOperations.IsPow2(alignment))
+        {
+            ThrowInvalidAlignment(alignment);
+        }
+        // Any block has the alignment of this allocator
+        return alignment <= _alignment ? TryAllocate(size, out allocation) : TryAllocateAligned(size.Value, alignment, out allocation);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryAllocateAligned(uint size, uint alignment, out TlsfAllocation allocation)
+    {
+        // The size is 0 only if its rounding is above the maximum
+        var blockSize = (Math.Max(size, 1) + _alignment - 1) & (0 - _alignment);
+        var freeBlockIndex = blockSize == 0 ? -1 : FindAlignedBlockOrAllocateChunk(blockSize, alignment);
+        if (freeBlockIndex < 0)
+        {
+            allocation = default;
+            return false;
+        }
+
+        // Get the new blocks before any change and before the references, as the array of blocks might grow: one for the padding, one for the rest
+        var padding = GetPadding(GetBlockAt(freeBlockIndex), alignment);
+        var newBlockCount = (padding != 0 ? 1 : 0) + (GetBlockAt(freeBlockIndex).Size - padding != blockSize ? 1 : 0);
+        for (var index = _indexToFirstAvailableBlock; newBlockCount > 0 && index >= 0; index = GetBlockAt(index).FreeLink.Next)
+        {
+            newBlockCount--;
+        }
+        ReserveBlocks(newBlockCount);
+        var paddingBlockIndex = padding != 0 ? GetNextAvailableBlockIndex() : -1;
+
+        ref var blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+        ref var freeBlock = ref GetBlockAt(ref blocks, freeBlockIndex);
+        RemoveBlockFromFreeList(ref blocks, ref freeBlock, GetBin(freeBlock.Size));
+        if (padding != 0)
+        {
+            // The padding becomes a free block. The block before it is always used, so there is nothing to merge until this allocation is freed.
+            ref var chunk = ref _chunks.UnsafeGetRefAt((nint)freeBlock.ChunkIndex);
+            var previousBlockIndex = freeBlock.PhysicalLink.Previous;
+            ref var paddingBlock = ref GetBlockAt(ref blocks, paddingBlockIndex);
+            paddingBlock.ChunkIndex = freeBlock.ChunkIndex;
+            paddingBlock.OffsetIntoChunk = freeBlock.OffsetIntoChunk;
+            paddingBlock.Size = padding;
+            paddingBlock.IsUsed = false;
+            paddingBlock.PhysicalLink.Previous = previousBlockIndex;
+            paddingBlock.PhysicalLink.Next = freeBlockIndex;
+            if (previousBlockIndex < 0)
+            {
+                chunk.FirstBlockInPhysicalOrder = paddingBlockIndex;
+            }
+            else
+            {
+                GetBlockAt(ref blocks, previousBlockIndex).PhysicalLink.Next = paddingBlockIndex;
+            }
+            chunk.FreeBlockCount++;
+            InsertBlockIntoFreeList(ref blocks, ref paddingBlock, paddingBlockIndex, GetBin(padding));
+
+            freeBlock.OffsetIntoChunk += padding;
+            freeBlock.Size -= padding;
+            freeBlock.PhysicalLink.Previous = paddingBlockIndex;
+        }
+
+        // The free block starts at an aligned address: insert it last, as it must be the first of its bin
+        var bin = GetBin(freeBlock.Size);
+        InsertBlockIntoFreeList(ref blocks, ref freeBlock, freeBlockIndex, bin);
+        allocation = AllocateFromFirstFreeBlock(ref blocks, freeBlockIndex, bin, blockSize);
+        return true;
+    }
 
     // Inlined in the two public methods, which are not inlined in their callers: Allocate would otherwise read back the whole allocation just after its fields are written, which is slow
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -159,7 +259,20 @@ public sealed unsafe class TlsfAllocator
             }
         }
 
-        // From here, the free block is the first one of its bin
+        allocation = AllocateFromFirstFreeBlock(ref blocks, freeBlockIndex, bin, blockSize);
+        return true;
+
+    Failed:
+        allocation = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Allocates the beginning of a free block, which must be the first one of its bin and large enough.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private TlsfAllocation AllocateFromFirstFreeBlock(ref Block blocks, int freeBlockIndex, int bin, uint blockSize)
+    {
         var usedBlockIndex = freeBlockIndex;
         if (GetBlockAt(ref blocks, freeBlockIndex).Size != blockSize)
         {
@@ -226,12 +339,7 @@ public sealed unsafe class TlsfAllocator
             Debug.Assert(chunk.FreeBlockCount >= 0);
         }
 
-        allocation = new TlsfAllocation(new(usedBlockIndex), chunk.Info.Id, chunk.Info.BaseAddress + offsetIntoChunk, blockSize);
-        return true;
-
-    Failed:
-        allocation = default;
-        return false;
+        return new TlsfAllocation(new(usedBlockIndex), chunk.Info.Id, chunk.Info.BaseAddress + offsetIntoChunk, blockSize);
     }
 
     /// <summary>
@@ -329,7 +437,7 @@ public sealed unsafe class TlsfAllocator
     /// </summary>
     /// <returns>The number of chunks freed.</returns>
     /// <remarks>
-    /// The allocator never frees a chunk by itself, except with <see cref="Reset"/>: call this method when the memory should be given back, for example after a peak.
+    /// The allocator never frees a chunk that it has used by itself, except with <see cref="Reset"/>: call this method when the memory should be given back, for example after a peak.
     /// The allocations and their tokens stay valid, but the order of <see cref="Chunks"/> can change.
     /// If <see cref="IMemoryChunkAllocator.FreeChunk"/> throws an exception, its chunk is no longer part of this allocator, and the next empty chunks are not freed.
     /// </remarks>
@@ -551,6 +659,12 @@ public sealed unsafe class TlsfAllocator
     private static void ThrowOutOfMemory(uint size) => throw new OutOfMemoryException($"Failed to allocate a block of size {size}");
 
     [DoesNotReturn]
+    private static void ThrowOutOfMemory(uint size, uint alignment) => throw new OutOfMemoryException($"Failed to allocate a block of size {size} with an alignment of {alignment}");
+
+    [DoesNotReturn]
+    private static void ThrowInvalidAlignment(uint alignment) => throw new ArgumentException($"The alignment must be a power of 2. The value {alignment} is invalid.", nameof(alignment));
+
+    [DoesNotReturn]
     private static void ThrowInvalidToken(int blockIndex) => throw new ArgumentException($"The block index {blockIndex} is out of range", "allocationToken");
 
     [DoesNotReturn]
@@ -707,10 +821,59 @@ public sealed unsafe class TlsfAllocator
             blockIndex = block.FreeLink.Next;
         }
 
-        return AllocateChunk(size);
+        return AllocateChunk(size, _alignment);
     }
 
-    private int AllocateChunk(uint size)
+    /// <summary>
+    /// Finds a free block that can contain a size at an aligned address, wherever it is in its bin.
+    /// </summary>
+    /// <param name="size">The size of the block, aligned to the alignment of this allocator.</param>
+    /// <param name="alignment">The alignment of the address, above the alignment of this allocator.</param>
+    /// <returns>The index of a free block, or -1 if there is no memory.</returns>
+    private int FindAlignedBlockOrAllocateChunk(uint size, uint alignment)
+    {
+        // The first block of each bin. This always succeeds with a bin whose blocks have room for the largest padding.
+        ref var blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+        var firstBin = _bins.GetNextBin(GetBin(size));
+        for (var bin = firstBin; bin >= 0; bin = _bins.GetNextBin(bin + 1))
+        {
+            var blockIndex = _bins.GetFirstFreeBlockIndexRefAt(bin);
+            if (CanContain(GetBlockAt(ref blocks, blockIndex), size, alignment))
+            {
+                return blockIndex;
+            }
+        }
+
+        // Before asking for a new chunk, check the other blocks of these bins
+        for (var bin = firstBin; bin >= 0; bin = _bins.GetNextBin(bin + 1))
+        {
+            for (var blockIndex = _bins.GetFirstFreeBlockIndexRefAt(bin); blockIndex >= 0; blockIndex = GetBlockAt(ref blocks, blockIndex).FreeLink.Next)
+            {
+                if (CanContain(GetBlockAt(ref blocks, blockIndex), size, alignment))
+                {
+                    return blockIndex;
+                }
+            }
+        }
+
+        return AllocateChunk(size, alignment);
+    }
+
+    private bool CanContain(in Block block, uint size, uint alignment) => block.Size >= size && block.Size - size >= GetPadding(block, alignment);
+
+    /// <summary>
+    /// Gets the size to skip at the beginning of a block to have an aligned address.
+    /// </summary>
+    private uint GetPadding(in Block block, uint alignment)
+        => AlignHelper.AlignUpOffset(_chunks.UnsafeGetRefAt((nint)block.ChunkIndex).Info.BaseAddress + block.OffsetIntoChunk, alignment);
+
+    /// <summary>
+    /// Adds a chunk with a free block that can contain a size at an aligned address.
+    /// </summary>
+    /// <param name="size">The size of the block, aligned to the alignment of this allocator.</param>
+    /// <param name="alignment">The alignment of the address, at least the alignment of this allocator.</param>
+    /// <returns>The index of the free block, which is the first of its bin, or -1 if there is no memory.</returns>
+    private int AllocateChunk(uint size, uint alignment)
     {
         // Get the room for the chunk and its block first, so that nothing can fail once the chunk is allocated
         _chunks.Capacity = _chunks.Count + 1;
@@ -733,18 +896,20 @@ public sealed unsafe class TlsfAllocator
             // We align the start and the size of the block to the alignment (so free blocks are always aligned)
             offset = AlignHelper.AlignUpOffset(chunk.BaseAddress, _alignment);
             freeSize = chunk.Size > offset ? (chunk.Size - offset) & (0 - _alignment) : 0;
-            if (freeSize >= size)
+            var alignedOffset = AlignHelper.AlignUpOffset(chunk.BaseAddress, alignment);
+            if ((ulong)alignedOffset + size <= (ulong)offset + freeSize)
             {
                 break;
             }
 
             // The chunk can't contain the block. If this is because its address is not aligned, ask once for the room that the alignment needs.
+            // Near 4 GB, this can be less than the worst case: it is enough if the next address needs the same padding.
             _context.FreeChunk(chunk.Id);
-            if (offset == 0 || minSize != size)
+            if (alignedOffset == 0 || minSize != size || (ulong)size + alignedOffset > uint.MaxValue)
             {
                 return -1;
             }
-            minSize = size + (_alignment - 1);
+            minSize = (uint)Math.Min((ulong)size + (alignment - 1), uint.MaxValue);
         }
 
         var chunkIndex = _chunks.Count;

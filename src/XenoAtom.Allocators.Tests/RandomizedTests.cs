@@ -11,15 +11,22 @@ namespace XenoAtom.Allocators.Tests;
 public class RandomizedTests
 {
     [TestMethod]
-    [DataRow(1, 64u, 4096u, 0u, 8192u)]
-    [DataRow(2, 64u, 65536u, 0u, 2048u)]
-    [DataRow(3, 64u, 1_000_003u, 0u, 65536u)]
-    [DataRow(4, 256u, 65536u, 16u, 65536u)]
-    [DataRow(5, 1024u, 65536u, 1000u, 100_000u)]
-    [DataRow(6, 65536u, 1u << 24, 4096u, 1u << 24)]
-    [DataRow(7, 64u, 1u << 31, 0u, uint.MaxValue)]
-    [DataRow(8, 1u, 65536u, 7u, 65536u)]
-    public void CompareWithModel(int seed, uint requestedAlignment, uint chunkSize, uint misalignment, uint maxSize)
+    [DataRow(1, 64u, 4096u, 0u, 8192u, 0)]
+    [DataRow(2, 64u, 65536u, 0u, 2048u, 0)]
+    [DataRow(3, 64u, 1_000_003u, 0u, 65536u, 0)]
+    [DataRow(4, 256u, 65536u, 16u, 65536u, 0)]
+    [DataRow(5, 1024u, 65536u, 1000u, 100_000u, 0)]
+    [DataRow(6, 65536u, 1u << 24, 4096u, 1u << 24, 0)]
+    [DataRow(7, 64u, 1u << 31, 0u, uint.MaxValue, 0)]
+    [DataRow(8, 1u, 65536u, 7u, 65536u, 0)]
+    [DataRow(9, 64u, 65536u, 0u, 8192u, 17, DisplayName = "Alignments up to 64 KB, aligned chunks")]
+    [DataRow(10, 64u, 65536u, 64u, 8192u, 17, DisplayName = "Alignments up to 64 KB, chunks aligned to 64 bytes")]
+    [DataRow(11, 64u, 1_000_003u, 40_000u, 65536u, 21, DisplayName = "Alignments up to 1 MB, above the size of a chunk")]
+    [DataRow(12, 256u, 1u << 26, 0u, 1u << 25, 17, DisplayName = "Alignments up to 64 KB, like the resources of a GPU")]
+    [DataRow(13, 256u, 65536u, 100u, 65536u, 14, DisplayName = "Alignments up to 8 KB, chunks not aligned")]
+    [DataRow(14, 64u, 1u << 31, 0u, uint.MaxValue, 32, DisplayName = "All the alignments and sizes, aligned chunks")]
+    [DataRow(15, 64u, 1u << 31, 4160u, uint.MaxValue, 32, DisplayName = "All the alignments and sizes, chunks aligned to 64 bytes")]
+    public void CompareWithModel(int seed, uint requestedAlignment, uint chunkSize, uint misalignment, uint maxSize, int alignmentCount)
     {
         var random = new Random(seed);
         var alignment = Math.Max(64, requestedAlignment);
@@ -43,7 +50,8 @@ public class RandomizedTests
             {
                 var size = random.Next(4) == 0 ? (uint)random.NextInt64(maxSize + 1L) : (uint)Math.Pow(maxSize, random.NextDouble());
                 mode = random.Next(20) switch { 0 => 1, 1 => 2, _ => 0 };
-                Allocate(size);
+                // An allocation in four has no alignment of its own
+                Allocate(size, alignmentCount == 0 || random.Next(4) == 0 ? null : 1u << random.Next(alignmentCount));
             }
             else
             {
@@ -79,8 +87,9 @@ public class RandomizedTests
         live.Clear();
         Check();
 
-        void Allocate(uint size)
+        void Allocate(uint size, uint? ownAlignment)
         {
+            var addressAlignment = Math.Max(alignment, ownAlignment ?? 0);
             var expectedSize = (Math.Max(size, 1L) + alignment - 1) / alignment * alignment;
             var requestCount = chunkAllocator.Requests.Count;
             var previousChunks = chunkAllocator.Live.Keys.ToArray();
@@ -89,7 +98,7 @@ public class RandomizedTests
             var allocation = default(TlsfAllocation);
             try
             {
-                isAllocated = tlsf.TryAllocate(size, out allocation);
+                isAllocated = ownAlignment is null ? tlsf.TryAllocate(size, out allocation) : tlsf.TryAllocate(size, ownAlignment.Value, out allocation);
             }
             catch (IOException)
             {
@@ -99,41 +108,38 @@ public class RandomizedTests
 
             if (chunkAllocator.Requests.Count > requestCount)
             {
-                Assert.IsLessThan(expectedSize, GetLargestFreeSize(previousChunks), "A new chunk was requested although a free block fits");
+                Assert.IsFalse(HasRoom(previousChunks, expectedSize, addressAlignment), "A new chunk was requested although a free block fits");
             }
 
             if (!isAllocated)
             {
+                Assert.IsFalse(HasRoom(previousChunks, expectedSize, addressAlignment), "The allocation failed although a free block fits");
                 Assert.AreEqual(mode == 2 && chunkAllocator.Requests.Count > requestCount, isThrown, "The exception of the chunk allocator is lost");
-                Assert.IsTrue(mode != 0 || expectedSize > uint.MaxValue, "The allocation should not fail");
+                // All the chunks need the same padding
+                var padding = (addressAlignment - misalignment % addressAlignment) % addressAlignment;
+                Assert.IsTrue(mode != 0 || expectedSize + padding > uint.MaxValue, "The allocation should not fail");
                 return;
             }
 
             Assert.AreEqual(expectedSize, allocation.Size.Value);
-            Assert.AreEqual(0ul, allocation.Address % alignment);
+            Assert.AreEqual(0ul, allocation.Address % addressAlignment);
             TlsfAllocatorTests.CheckInsideChunk(chunkAllocator, allocation);
             live.Add(allocation);
         }
 
         // From the chunks that existed before the last request and the live allocations
-        long GetLargestFreeSize(ulong[] chunkIds)
+        bool HasRoom(ulong[] chunkIds, long size, uint addressAlignment)
         {
-            var largest = 0L;
-            var ends = chunkIds.ToDictionary(x => x, GetAlignedBase);
+            var ends = chunkIds.ToDictionary(x => x, x => (ulong)chunkAllocator.Live[x].BaseAddress);
             foreach (var allocation in live.OrderBy(x => x.Address.Value))
             {
-                largest = Math.Max(largest, (long)(allocation.Address - ends[allocation.ChunkId]));
+                if (IsInside(ends[allocation.ChunkId], allocation.Address)) return true;
                 ends[allocation.ChunkId] = allocation.Address + allocation.Size;
             }
-            foreach (var (chunkId, end) in ends)
-            {
-                var chunk = chunkAllocator.Live[chunkId];
-                largest = Math.Max(largest, (long)(chunk.BaseAddress + chunk.Size - end) / alignment * alignment);
-            }
-            return largest;
-        }
+            return ends.Any(x => IsInside(x.Value, chunkAllocator.Live[x.Key].BaseAddress + chunkAllocator.Live[x.Key].Size));
 
-        ulong GetAlignedBase(ulong chunkId) => ((ulong)chunkAllocator.Live[chunkId].BaseAddress + alignment - 1) / alignment * alignment;
+            bool IsInside(ulong start, ulong end) => (start + addressAlignment - 1) / addressAlignment * addressAlignment + (ulong)size <= end;
+        }
 
         void Check()
         {

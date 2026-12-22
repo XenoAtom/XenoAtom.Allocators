@@ -5,7 +5,7 @@
 namespace XenoAtom.Allocators;
 
 /// <summary>
-/// An allocation from a <see cref="TlsfAllocator"/> returned by <see cref="TlsfAllocator.Allocate"/>.
+/// An allocation from a <see cref="TlsfAllocator"/> returned by <see cref="TlsfAllocator.Allocate(uint)"/>.
 /// </summary>
 public readonly record struct TlsfAllocation
 {
