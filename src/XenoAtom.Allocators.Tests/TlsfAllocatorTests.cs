@@ -104,6 +104,28 @@ public class TlsfAllocatorTests
     }
 
     [TestMethod]
+    [DataRow(0u, new[] { 0x8000_0000u })]
+    [DataRow(64u, new[] { 0x8000_0000u, uint.MaxValue })]
+    public void MaximumAlignment(uint misalignment, uint[] expectedRequests)
+    {
+        const uint MaxAlignment = 0x8000_0000;
+        var chunkAllocator = new TestChunkAllocator(0, misalignment);
+        var tlsf = new TlsfAllocator(chunkAllocator, MaxAlignment);
+
+        for (int i = 0; i < 2; i++)
+        {
+            var allocation = tlsf.Allocate(1);
+            Assert.AreEqual(MaxAlignment, allocation.Size.Value);
+            Assert.AreEqual(0ul, allocation.Address % MaxAlignment);
+            CheckInsideChunk(chunkAllocator, allocation);
+            TlsfAllocatorChecker.Check(tlsf, MaxAlignment);
+            tlsf.Free(allocation);
+            TlsfAllocatorChecker.Check(tlsf, MaxAlignment);
+        }
+        CollectionAssert.AreEqual(expectedRequests, chunkAllocator.Requests);
+    }
+
+    [TestMethod]
     public void SizeZero()
     {
         var tlsf = new TlsfAllocator(new TestChunkAllocator(65536), Alignment);
@@ -254,6 +276,49 @@ public class TlsfAllocatorTests
         TlsfAllocatorChecker.Check(tlsf, Alignment);
         tlsf.Free(allocations[2]);
         TlsfAllocatorChecker.Check(tlsf, Alignment);
+    }
+
+    [TestMethod]
+    public void DoesNotAllocateManagedMemoryWithinTheCapacity()
+    {
+        const int BlockCount = 1024;
+        var tlsf = new TlsfAllocator(new NoAllocationChunkAllocator(), new TlsfAllocatorConfig { PreAllocatedChunkCount = 1, PreAllocatedAvailableBlockCount = BlockCount });
+        var tokens = new TlsfAllocationToken[BlockCount];
+        Run(); // JIT
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 10; i++)
+        {
+            Run();
+        }
+        Assert.AreEqual(0, GC.GetAllocatedBytesForCurrentThread() - before);
+
+        // Uses all the blocks, then takes a new chunk while all of them are available
+        void Run()
+        {
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                tokens[i] = tlsf.Allocate(64);
+            }
+            foreach (var token in tokens)
+            {
+                tlsf.Free(token);
+            }
+            tlsf.ReleaseEmptyChunks();
+        }
+    }
+
+    private sealed class NoAllocationChunkAllocator : IMemoryChunkAllocator
+    {
+        public bool TryAllocateChunk(MemorySize minSize, out MemoryChunk chunk)
+        {
+            chunk = new MemoryChunk(0, 65536, 65536);
+            return true;
+        }
+
+        public void FreeChunk(MemoryChunkId chunk)
+        {
+        }
     }
 
     internal static void CheckInsideChunk(TestChunkAllocator chunkAllocator, in TlsfAllocation allocation)

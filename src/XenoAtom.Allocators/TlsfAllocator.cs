@@ -118,6 +118,7 @@ public sealed unsafe class TlsfAllocator
     /// <returns><c>true</c> if the allocation was successful; otherwise <c>false</c>.</returns>
     /// <remarks>
     /// The allocation fails if the size rounded up to the alignment is not below 4 GB, or if no free block is large enough and the chunk allocator does not provide a chunk that can contain it.
+    /// It takes a constant time, except before asking for a new chunk: the free blocks whose size is close to the requested size are then checked one by one.
     /// </remarks>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public bool TryAllocate(MemorySize size, out TlsfAllocation allocation) => TryAllocateCore(size.Value, out allocation);
@@ -176,7 +177,7 @@ public sealed unsafe class TlsfAllocator
         }
 
         ref var freeBlock = ref GetBlockAt(ref blocks, freeBlockIndex);
-        ref var chunk = ref _chunks.UnsafeGetRefAt((int)freeBlock.ChunkIndex);
+        ref var chunk = ref _chunks.UnsafeGetRefAt((nint)freeBlock.ChunkIndex);
         var offsetIntoChunk = freeBlock.OffsetIntoChunk;
         chunk.TotalAllocated += blockSize;
         chunk.UsedBlockCount++;
@@ -237,9 +238,10 @@ public sealed unsafe class TlsfAllocator
     /// Frees an allocation.
     /// </summary>
     /// <param name="allocationToken">The allocation token to free.</param>
-    /// <exception cref="ArgumentException">If the token is not from this allocator or if it is already freed.</exception>
+    /// <exception cref="ArgumentException">If the token is not the one of a current allocation.</exception>
     /// <remarks>
-    /// The tokens are reused: freeing a token twice is only detected until another allocation gets the same token.
+    /// The tokens are reused and do not identify their allocator. A token that is already freed, or that comes from another allocator, is not detected if it is also the token of a current allocation of this allocator:
+    /// this allocation would be freed instead.
     /// </remarks>
     public void Free(TlsfAllocationToken allocationToken)
     {
@@ -257,7 +259,7 @@ public sealed unsafe class TlsfAllocator
         }
 
         // Update statistics for the chunk
-        ref var chunk = ref _chunks.UnsafeGetRefAt((int)block.ChunkIndex);
+        ref var chunk = ref _chunks.UnsafeGetRefAt((nint)block.ChunkIndex);
         var size = block.Size;
         chunk.TotalAllocated -= size;
         chunk.UsedBlockCount--;
@@ -712,7 +714,10 @@ public sealed unsafe class TlsfAllocator
     {
         // Get the room for the chunk and its block first, so that nothing can fail once the chunk is allocated
         _chunks.Capacity = _chunks.Count + 1;
-        ReserveBlocks(1);
+        if (_indexToFirstAvailableBlock < 0)
+        {
+            ReserveBlocks(1);
+        }
 
         var minSize = size;
         MemoryChunk chunk;
@@ -819,7 +824,7 @@ public sealed unsafe class TlsfAllocator
         public int GetNextBin(int bin)
         {
             Debug.Assert(bin >= 0 && bin <= TotalBinCount);
-            var wordIndex = bin >> 6;
+            var wordIndex = bin >>> 6;
             var word = _bitmap[wordIndex] & (ulong.MaxValue << bin);
             if (word == 0)
             {
@@ -837,18 +842,18 @@ public sealed unsafe class TlsfAllocator
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SetBit(int bin)
         {
-            _bitmap[bin >> 6] |= 1UL << bin;
-            _wordBitmap |= 1U << (bin >> 6);
+            _bitmap[bin >>> 6] |= 1UL << bin;
+            _wordBitmap |= 1U << (bin >>> 6);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ClearBit(int bin)
         {
-            var word = _bitmap[bin >> 6] & ~(1UL << bin);
-            _bitmap[bin >> 6] = word;
+            var word = _bitmap[bin >>> 6] & ~(1UL << bin);
+            _bitmap[bin >>> 6] = word;
             if (word == 0)
             {
-                _wordBitmap &= ~(1U << (bin >> 6));
+                _wordBitmap &= ~(1U << (bin >>> 6));
             }
         }
 

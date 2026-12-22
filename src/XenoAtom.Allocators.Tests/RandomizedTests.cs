@@ -85,6 +85,7 @@ public class RandomizedTests
             var requestCount = chunkAllocator.Requests.Count;
             var previousChunks = chunkAllocator.Live.Keys.ToArray();
             var isAllocated = false;
+            var isThrown = false;
             var allocation = default(TlsfAllocation);
             try
             {
@@ -93,6 +94,7 @@ public class RandomizedTests
             catch (IOException)
             {
                 Assert.AreEqual(2, mode);
+                isThrown = true;
             }
 
             if (chunkAllocator.Requests.Count > requestCount)
@@ -102,6 +104,7 @@ public class RandomizedTests
 
             if (!isAllocated)
             {
+                Assert.AreEqual(mode == 2 && chunkAllocator.Requests.Count > requestCount, isThrown, "The exception of the chunk allocator is lost");
                 Assert.IsTrue(mode != 0 || expectedSize > uint.MaxValue, "The allocation should not fail");
                 return;
             }
