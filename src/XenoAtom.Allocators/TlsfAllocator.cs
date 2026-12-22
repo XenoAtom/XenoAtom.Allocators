@@ -40,8 +40,8 @@ public sealed unsafe class TlsfAllocator
     private BinsDirectory _bins;
 
     // Constants
-    private const int BaseBin0Log2 = 10; // Maximum 1024 bytes in the first level bin
-    private const int BinCount = 32 - BaseBin0Log2;
+    private const int BaseBin0Log2 = 10; // The first level bin 0 is for the sizes below 1024 bytes, then there is one first level bin per power of two
+    private const int BinCount = 32 - BaseBin0Log2 + 1;
     private const int SubBinsLog2 = 4; // It means that we have 16 sub-bins - so an ushort per bin for the bitmap
     private const int SubBinCount = 1 << SubBinsLog2;
     private const int TotalBinCount = BinCount * SubBinCount;
@@ -337,8 +337,8 @@ public sealed unsafe class TlsfAllocator
         bool hasBins = false;
         for (int i = 0; i < BinCount; i++)
         {
-            var firstLevelBinSizeStart = i == 0 ? 0 : (uint)(1 << (i + BaseBin0Log2 - 1));
-            var firstLevelBinSizeEnd = i == 0 ? (uint)(1 << (i + BaseBin0Log2 - 1)) : (uint)(1 << (i + BaseBin0Log2));
+            var firstLevelBinSizeStart = i == 0 ? 0 : 1UL << (i + BaseBin0Log2 - 1);
+            var firstLevelBinSizeEnd = 1UL << (i + BaseBin0Log2);
             var sizeOfSecondLevelBin = (firstLevelBinSizeEnd - firstLevelBinSizeStart) >> SubBinsLog2;
 
             var mask2 = _bins.GetSecondLevelBitmap(i);
@@ -355,7 +355,7 @@ public sealed unsafe class TlsfAllocator
                 {
                     if (_bins.IsSecondLevelBitSet(i, j))
                     {
-                        var secondLevelBinSizeStart = firstLevelBinSizeStart + j * sizeOfSecondLevelBin;
+                        var secondLevelBinSizeStart = firstLevelBinSizeStart + (uint)j * sizeOfSecondLevelBin;
                         var secondLevelBinSizeEnd = secondLevelBinSizeStart + sizeOfSecondLevelBin;
 
                         buffer.AppendLine($"  Bin L2 ({j}): [0x{secondLevelBinSizeStart:x}, 0x{secondLevelBinSizeEnd - 1:x}[ -> FirstFreeBlock: {_bins.GetFirstFreeBlockIndexRefAt(i, j)}");
@@ -560,106 +560,103 @@ public sealed unsafe class TlsfAllocator
 
     private ref Block TryFindSuitableBlock(uint size, ref int firstLevelIndex, ref int secondLevelIndex, out int blockIndex)
     {
-        int originalFirstLevelIndex = firstLevelIndex;
-        firstLevelIndex = _bins.GetFirstLevelIndexAvailableAt(firstLevelIndex);
-        if (firstLevelIndex > originalFirstLevelIndex)
+        // The blocks of the bin of this size can be smaller than the size, as a bin is for a range of sizes. Only the first one is checked here.
+        var firstBlockIndex = _bins.GetFirstFreeBlockIndexRefAt(firstLevelIndex, secondLevelIndex);
+        if (firstBlockIndex >= 0)
         {
-            secondLevelIndex = 0;
+            ref var block = ref GetBlockAt(firstBlockIndex);
+            if (block.Size >= size)
+            {
+                blockIndex = firstBlockIndex;
+                return ref block;
+            }
         }
 
-        findFirstLevel:
-        // If we don't have a block in higher level directory, we need to allocate a new chunk
-        if (firstLevelIndex < 0)
+        // Any block of the next bins is large enough
+        var nextFirstLevelIndex = firstLevelIndex;
+        var nextSecondLevelIndex = _bins.GetSecondLevelIndexAvailableAt(nextFirstLevelIndex, secondLevelIndex + 1);
+        if (nextSecondLevelIndex < 0)
         {
-            if (!_context.TryAllocateChunk(new(size), out var localChunk))
+            nextFirstLevelIndex = _bins.GetFirstLevelIndexAvailableAt(firstLevelIndex + 1);
+            if (nextFirstLevelIndex >= 0)
             {
-                blockIndex = -1;
-                return ref Unsafe.NullRef<Block>();
+                nextSecondLevelIndex = _bins.GetSecondLevelIndexAvailableAt(nextFirstLevelIndex, 0);
             }
-
-            int chunkIndex = _chunks.Count;
-            ref var chunkEntry = ref _chunks.UnsafeGetOrCreate(chunkIndex);
-            chunkEntry = default;
-
-            ref var chunk = ref chunkEntry.Info;
-            blockIndex = GetNextAvailableBlockIndex();
-            chunkEntry.FreeBlockCount++;
-            chunkEntry.FirstBlockInPhysicalOrder = blockIndex;
-            chunk = localChunk;
-            
-            Debug.Assert(BitOperations.IsPow2(chunk.Size));
-            ref var block = ref GetOrCreateBlockAt(blockIndex);
-            block.ChunkIndex = (uint)chunkIndex;
-            // We align the offset to the alignment (so free blocks are always aligned)
-            block.OffsetIntoChunk = AlignHelper.AlignUpOffset(chunk.BaseAddress, _alignment);
-            block.Size = chunk.Size - block.OffsetIntoChunk;
-            block.IsUsed = false;
-            block.FreeLink = BlockLinks.Undefined;
-            block.PhysicalLink = BlockLinks.Undefined;
-
-            // Update the first level directory
-            var firstLevelIndexChunk = Mapping(chunk.Size, out var localSecondLevelIndex);
-            // Update the second level directory
-            InsertBlockIntoFreeList(ref block, blockIndex, firstLevelIndexChunk, localSecondLevelIndex);
-
-            firstLevelIndex = firstLevelIndexChunk;
-            secondLevelIndex = localSecondLevelIndex;
-            return ref block;
         }
-        else
+
+        if (nextSecondLevelIndex >= 0)
         {
-            var localFirstLevelIndex = firstLevelIndex;
-            var localSecondLevelIndex = secondLevelIndex;
-
-            localSecondLevelIndex = _bins.GetSecondLevelIndexAvailableAt(localFirstLevelIndex, localSecondLevelIndex);
-
-            // If we are failing to find a block in the second level directory, we need to move to the next first level directory
-            // to 1) find an existing level directory with a free block or 2) allocate a new chunk
-            if (localSecondLevelIndex < 0)
-            {
-                firstLevelIndex = _bins.GetFirstLevelIndexAvailableAt(firstLevelIndex + 1);
-                secondLevelIndex = 0;
-                goto findFirstLevel;
-            }
-
-            firstLevelIndex = localFirstLevelIndex;
-            secondLevelIndex = localSecondLevelIndex;
-
-            blockIndex = _bins.GetFirstFreeBlockIndexRefAt(localFirstLevelIndex, localSecondLevelIndex);
-            ref var block = ref GetBlockAt(blockIndex);
-
-            // This case can happen if we have a block that is too small for the requested size
-            // it still appears in the free list but the granularity of the 2nd level doesn't guarantee that the block is big enough
-            // For example a free block might be of size 16384 - 128, and we ask for a block size of 16384 - 64
-            // In both cases, the first level is 3, and the second level is 0, but the block with a size of (16384 - 128) is not enough for the requested size (16384 - 64)
-            if (block.Size < size)
-            {
-                firstLevelIndex = _bins.GetFirstLevelIndexAvailableAt(firstLevelIndex + 1);
-                secondLevelIndex = 0;
-                goto findFirstLevel;
-            }
-            return ref block;
+            firstLevelIndex = nextFirstLevelIndex;
+            secondLevelIndex = nextSecondLevelIndex;
+            blockIndex = _bins.GetFirstFreeBlockIndexRefAt(firstLevelIndex, secondLevelIndex);
+            return ref GetBlockAt(blockIndex);
         }
+
+        // Before asking for a new chunk, check the other blocks of the bin of this size
+        while (firstBlockIndex >= 0)
+        {
+            ref var block = ref GetBlockAt(firstBlockIndex);
+            if (block.Size >= size)
+            {
+                blockIndex = firstBlockIndex;
+                return ref block;
+            }
+            firstBlockIndex = block.FreeLink.Next;
+        }
+
+        return ref TryAllocateChunk(size, out firstLevelIndex, out secondLevelIndex, out blockIndex);
     }
-    
+
+    private ref Block TryAllocateChunk(uint size, out int firstLevelIndex, out int secondLevelIndex, out int blockIndex)
+    {
+        if (!_context.TryAllocateChunk(new(size), out var localChunk))
+        {
+            firstLevelIndex = -1;
+            secondLevelIndex = -1;
+            blockIndex = -1;
+            return ref Unsafe.NullRef<Block>();
+        }
+
+        int chunkIndex = _chunks.Count;
+        ref var chunkEntry = ref _chunks.UnsafeGetOrCreate(chunkIndex);
+        chunkEntry = default;
+
+        ref var chunk = ref chunkEntry.Info;
+        blockIndex = GetNextAvailableBlockIndex();
+        chunkEntry.FreeBlockCount++;
+        chunkEntry.FirstBlockInPhysicalOrder = blockIndex;
+        chunk = localChunk;
+
+        Debug.Assert(BitOperations.IsPow2(chunk.Size));
+        ref var block = ref GetOrCreateBlockAt(blockIndex);
+        block.ChunkIndex = (uint)chunkIndex;
+        // We align the offset to the alignment (so free blocks are always aligned)
+        block.OffsetIntoChunk = AlignHelper.AlignUpOffset(chunk.BaseAddress, _alignment);
+        block.Size = chunk.Size - block.OffsetIntoChunk;
+        block.IsUsed = false;
+        block.FreeLink = BlockLinks.Undefined;
+        block.PhysicalLink = BlockLinks.Undefined;
+
+        firstLevelIndex = Mapping(chunk.Size, out secondLevelIndex);
+        InsertBlockIntoFreeList(ref block, blockIndex, firstLevelIndex, secondLevelIndex);
+        return ref block;
+    }
+
+    /// <summary>
+    /// Gets the bin that contains the free blocks of the specified size.
+    /// </summary>
+    /// <param name="size">The size of a block.</param>
+    /// <param name="secondLevelIndex">The index of the second level: one of the 16 parts of equal size of the first level.</param>
+    /// <returns>The index of the first level: 0 for the sizes below 1024 bytes, then one per power of two (1 for 1024 to 2047, 2 for 2048 to 4095...).</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Mapping(uint size, out int secondLevelIndex)
     {
-        int firstIndex;
-        var value = size >> BaseBin0Log2;
-        if (value == 0)
-        {
-            firstIndex = 0;
-            secondLevelIndex = 0;
-        }
-        else
-        {
-            firstIndex = 31 - BitOperations.LeadingZeroCount(value);
-            secondLevelIndex = (int)(value ^ (1 << firstIndex)) >> (firstIndex - SubBinsLog2);
-        }
-        return firstIndex;
+        // The first two levels have the same size (1024 bytes), so the size of their second level bins is the same
+        var log2 = BitOperations.Log2(size | (1U << BaseBin0Log2));
+        var bin = ((log2 - BaseBin0Log2) << SubBinsLog2) + (int)(size >> (log2 - SubBinsLog2));
+        secondLevelIndex = bin & (SubBinCount - 1);
+        return bin >> SubBinsLog2;
     }
-
     private struct BinsDirectory
     {
         private uint _firstLevelBitmap;

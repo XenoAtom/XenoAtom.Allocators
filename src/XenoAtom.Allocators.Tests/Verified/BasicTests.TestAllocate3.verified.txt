@@ -15,10 +15,10 @@
       FreeBlockCount: 1
       FirstBlockInPhysicalOrder: 1
     
-    Bins: 0b0000_0000_0000_0000_0000_0000_0010_0000
+    Bins: 0b0000_0000_0000_0000_0000_0000_0100_0000
     ----------------------------------------
-    Bin L1 (5): [0x4000, 0x7fff[ -> Mask: 0b0100_0000_0000_0000
-      Bin L2 (14): [0x7800, 0x7bff[ -> FirstFreeBlock: 0
+    Bin L1 (6): [0x8000, 0xffff[ -> Mask: 0b0100_0000_0000_0000
+      Bin L2 (14): [0xf000, 0xf7ff[ -> FirstFreeBlock: 0
     
     Blocks:   4
     -----------
@@ -44,10 +44,10 @@
       FreeBlockCount: 1
       FirstBlockInPhysicalOrder: 2
     
-    Bins: 0b0000_0000_0000_0000_0000_0000_0100_0000
+    Bins: 0b0000_0000_0000_0000_0000_0000_1000_0000
     ----------------------------------------
-    Bin L1 (6): [0x8000, 0xffff[ -> Mask: 0b0000_0000_0000_0001
-      Bin L2 (0): [0x8000, 0x87ff[ -> FirstFreeBlock: 2
+    Bin L1 (7): [0x10000, 0x1ffff[ -> Mask: 0b0000_0000_0000_0001
+      Bin L2 (0): [0x10000, 0x10fff[ -> FirstFreeBlock: 2
     
     Blocks:   4
     -----------

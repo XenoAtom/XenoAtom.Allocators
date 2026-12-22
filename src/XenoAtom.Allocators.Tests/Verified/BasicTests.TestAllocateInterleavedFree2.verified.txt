@@ -15,10 +15,10 @@
       FreeBlockCount: 1
       FirstBlockInPhysicalOrder: 1
     
-    Bins: 0b0000_0000_0000_0000_0000_0000_0010_0000
+    Bins: 0b0000_0000_0000_0000_0000_0000_0100_0000
     ----------------------------------------
-    Bin L1 (5): [0x4000, 0x7fff[ -> Mask: 0b1000_0000_0000_0000
-      Bin L2 (15): [0x7c00, 0x7fff[ -> FirstFreeBlock: 0
+    Bin L1 (6): [0x8000, 0xffff[ -> Mask: 0b1000_0000_0000_0000
+      Bin L2 (15): [0xf800, 0xffff[ -> FirstFreeBlock: 0
     
     Blocks:   4
     -----------
@@ -44,12 +44,12 @@
       FreeBlockCount: 2
       FirstBlockInPhysicalOrder: 1
     
-    Bins: 0b0000_0000_0000_0000_0000_0000_0010_0001
+    Bins: 0b0000_0000_0000_0000_0000_0000_0100_0001
     ----------------------------------------
-    Bin L1 (0): [0x0, 0x1ff[ -> Mask: 0b0000_0000_0000_0001
-      Bin L2 (0): [0x0, 0x1f[ -> FirstFreeBlock: 2
-    Bin L1 (5): [0x4000, 0x7fff[ -> Mask: 0b1000_0000_0000_0000
-      Bin L2 (15): [0x7c00, 0x7fff[ -> FirstFreeBlock: 0
+    Bin L1 (0): [0x0, 0x3ff[ -> Mask: 0b0000_0000_0000_0010
+      Bin L2 (1): [0x40, 0x7f[ -> FirstFreeBlock: 2
+    Bin L1 (6): [0x8000, 0xffff[ -> Mask: 0b1000_0000_0000_0000
+      Bin L2 (15): [0xf800, 0xffff[ -> FirstFreeBlock: 0
     
     Blocks:   4
     -----------
@@ -75,10 +75,10 @@
       FreeBlockCount: 1
       FirstBlockInPhysicalOrder: 1
     
-    Bins: 0b0000_0000_0000_0000_0000_0000_0010_0000
+    Bins: 0b0000_0000_0000_0000_0000_0000_0100_0000
     ----------------------------------------
-    Bin L1 (5): [0x4000, 0x7fff[ -> Mask: 0b1000_0000_0000_0000
-      Bin L2 (15): [0x7c00, 0x7fff[ -> FirstFreeBlock: 3
+    Bin L1 (6): [0x8000, 0xffff[ -> Mask: 0b1000_0000_0000_0000
+      Bin L2 (15): [0xf800, 0xffff[ -> FirstFreeBlock: 3
     
     Blocks:   4
     -----------
@@ -104,10 +104,10 @@
       FreeBlockCount: 1
       FirstBlockInPhysicalOrder: 1
     
-    Bins: 0b0000_0000_0000_0000_0000_0000_0100_0000
+    Bins: 0b0000_0000_0000_0000_0000_0000_1000_0000
     ----------------------------------------
-    Bin L1 (6): [0x8000, 0xffff[ -> Mask: 0b0000_0000_0000_0001
-      Bin L2 (0): [0x8000, 0x87ff[ -> FirstFreeBlock: 1
+    Bin L1 (7): [0x10000, 0x1ffff[ -> Mask: 0b0000_0000_0000_0001
+      Bin L2 (0): [0x10000, 0x10fff[ -> FirstFreeBlock: 1
     
     Blocks:   4
     -----------
