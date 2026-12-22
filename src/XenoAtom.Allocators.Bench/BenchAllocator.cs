@@ -76,23 +76,25 @@ public class BenchAllocator
 
     private unsafe class BasicChunkAllocator : IMemoryChunkAllocator
     {
-        private readonly Dictionary<int, MemoryChunk> _chunks = new Dictionary<int, MemoryChunk>();
-        private const int ChunkSize = 65536;
-        
+        private readonly Dictionary<ulong, MemoryChunk> _chunks = new();
+        private ulong _nextId;
+        private const uint ChunkSize = 65536;
+
         public bool TryAllocateChunk(MemorySize minSize, out MemoryChunk chunk)
         {
-            var blockSize = (uint)Math.Max(ChunkSize, (int)minSize.Value);
-            var address = NativeMemory.AlignedAlloc(blockSize, 64);
-            chunk = new MemoryChunk((ulong)_chunks.Count, (ulong)address, blockSize);
-            _chunks.Add(_chunks.Count, chunk);
+            var size = Math.Max(ChunkSize, minSize.Value);
+            var address = NativeMemory.AlignedAlloc(size, 64);
+            chunk = new MemoryChunk(_nextId++, (ulong)address, size);
+            _chunks.Add(chunk.Id, chunk);
             return true;
         }
 
         public void FreeChunk(MemoryChunkId chunkId)
         {
-            var chunk = _chunks[(int)chunkId.Value];
-            NativeMemory.AlignedFree((void*)(ulong)chunk.BaseAddress);
-            _chunks.Remove((int)chunkId.Value);
+            if (_chunks.Remove(chunkId, out var chunk))
+            {
+                NativeMemory.AlignedFree((void*)(ulong)chunk.BaseAddress);
+            }
         }
     }
 }
