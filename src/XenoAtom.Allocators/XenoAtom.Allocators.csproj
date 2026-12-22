@@ -10,11 +10,11 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <Description>This is a default project description</Description>
+    <Description>A fast, lightweight and low-level TLSF (Two-Level Segregated Fit) memory allocator that sub-allocates chunks provided by a pluggable backend (native memory, managed memory, GPU memory...).</Description>
     <Copyright>Alexandre Mutel</Copyright>
     <NeutralLanguage>en-US</NeutralLanguage>
     <Authors>Alexandre Mutel</Authors>
-    <PackageTags>allocator;tlsf</PackageTags>
+    <PackageTags>allocator;tlsf;memory;native;gpu</PackageTags>
     <PackageReadmeFile>readme.md</PackageReadmeFile>
     <PackageIcon>XenoAtom.Allocators.png</PackageIcon>
     <PackageProjectUrl>https://github.com/XenoAtom/XenoAtom.Allocators</PackageProjectUrl>
@@ -33,6 +33,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="$(AssemblyName).Tests" />
     <PackageReference Include="MinVer">
+      <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="XenoAtom.Collections" />
