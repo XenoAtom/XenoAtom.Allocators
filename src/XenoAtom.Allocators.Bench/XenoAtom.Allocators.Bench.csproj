@@ -16,6 +16,9 @@
     Set the environment variable BENCH_ALLOCATORS_VERSION to a published version (e.g 3.2.1) to run the same benchmarks on the package.
     It is an environment variable so that it reaches the projects that BenchmarkDotNet builds.
   -->
+  <PropertyGroup Condition="'$(BENCH_ALLOCATORS_VERSION)' == '' OR $([MSBuild]::VersionGreaterThanOrEquals('$(BENCH_ALLOCATORS_VERSION)', '3.4.0'))">
+    <DefineConstants>$(DefineConstants);HAS_ALIGNMENT_PER_ALLOCATION</DefineConstants>
+  </PropertyGroup>
   <ItemGroup Condition="'$(BENCH_ALLOCATORS_VERSION)' == ''">
     <ProjectReference Include="..\XenoAtom.Allocators\XenoAtom.Allocators.csproj" />
   </ItemGroup>

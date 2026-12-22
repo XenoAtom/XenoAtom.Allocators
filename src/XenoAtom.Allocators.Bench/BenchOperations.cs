@@ -63,6 +63,58 @@ public class BenchOperations
         }
     }
 
+#if HAS_ALIGNMENT_PER_ALLOCATION
+    private readonly TlsfAllocator _alignedAllocator = new(new FakeChunkAllocator(65536), 64);
+    private readonly TlsfAllocator _alignedChurnAllocator = new(new FakeChunkAllocator(1024 * 1024), 64);
+    private readonly TlsfAllocationToken[] _alignedLiveTokens = new TlsfAllocationToken[LiveCount];
+
+    [GlobalSetup(Targets = [nameof(AllocateFreeAligned), nameof(ChurnAligned)])]
+    public void SetupAligned()
+    {
+        Setup();
+
+        // The next allocations need a padding after this one
+        _alignedAllocator.Allocate(64);
+
+        var random = new Random(42);
+        for (int i = 0; i < LiveCount; i++)
+        {
+            _alignedLiveTokens[i] = _alignedChurnAllocator.Allocate(NextLogUniform(random, 16, 32768), 256);
+        }
+        for (int i = 0; i < 200; i++)
+        {
+            ChurnAligned();
+        }
+    }
+
+    /// <summary>Like <see cref="AllocateFree"/> with an alignment of 4 KB: the padding and the rest of the chunk are free blocks.</summary>
+    [Benchmark(OperationsPerInvoke = Count)]
+    public void AllocateFreeAligned()
+    {
+        var allocator = _alignedAllocator;
+        foreach (var size in _sizes)
+        {
+            allocator.Free(allocator.Allocate(size, 4096));
+        }
+    }
+
+    /// <summary>Like <see cref="Churn"/>, with an alignment of 256 bytes for all the allocations.</summary>
+    [Benchmark(OperationsPerInvoke = Count)]
+    public void ChurnAligned()
+    {
+        var allocator = _alignedChurnAllocator;
+        var tokens = _alignedLiveTokens;
+        var slots = _churnSlots;
+        var sizes = _churnSizes;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            ref var token = ref tokens[slots[i]];
+            allocator.Free(token);
+            token = allocator.Allocate(sizes[i], 256);
+        }
+    }
+#endif
+
     [Benchmark(OperationsPerInvoke = Count)]
     public void FreeInOrder()
     {
