@@ -9,10 +9,18 @@
 
   <ItemGroup>
     <PackageReference Include="BenchmarkDotNet" />
+    <PackageReference Include="XenoAtom.Collections" />
   </ItemGroup>
 
-  <ItemGroup>
+  <!--
+    Set the environment variable BENCH_ALLOCATORS_VERSION to a published version (e.g 3.2.1) to run the same benchmarks on the package.
+    It is an environment variable so that it reaches the projects that BenchmarkDotNet builds.
+  -->
+  <ItemGroup Condition="'$(BENCH_ALLOCATORS_VERSION)' == ''">
     <ProjectReference Include="..\XenoAtom.Allocators\XenoAtom.Allocators.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(BENCH_ALLOCATORS_VERSION)' != ''">
+    <PackageReference Include="XenoAtom.Allocators" VersionOverride="$(BENCH_ALLOCATORS_VERSION)" />
   </ItemGroup>
 
 </Project>
