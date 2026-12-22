@@ -41,17 +41,18 @@
       TotalAllocated: MemorySize(0)
       UsedBlockCount: 0
       FreeBlockCount: 1
-      FirstBlockInPhysicalOrder: 2
+      FirstBlockInPhysicalOrder: 1
     
     Bins: 0b0000_0000_0000_0000_0000_0000_1000_0000
     ----------------------------------------
     Bin L1 (7): [0x10000, 0x1ffff[ -> Mask: 0b0000_0000_0000_0001
-      Bin L2 (0): [0x10000, 0x10fff[ -> FirstFreeBlock: 2
+      Bin L2 (0): [0x10000, 0x10fff[ -> FirstFreeBlock: 1
     
     Blocks:   3
     -----------
      Block Chunk Offset   Size Status     Free Links     Phys Links
-     [0-1]                      Avail                              
-       [2]     0      0  65536   Free     -1 <->  -1     -1 <->  -1
+       [0]                      Avail                              
+       [1]     0      0  65536   Free     -1 <->  -1     -1 <->  -1
+       [2]                      Avail                              
     
 }

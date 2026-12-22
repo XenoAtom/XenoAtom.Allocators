@@ -17,14 +17,6 @@ internal static class AlignHelper
         return (value + alignment - 1) & ~(ulong)(alignment - 1);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static uint AlignUp(uint value, uint alignment)
-    {
-        Debug.Assert(BitOperations.IsPow2(alignment));
-        return (value + alignment - 1) & ~(uint)(alignment - 1);
-    }
-
-    //[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static uint AlignUpOffset(ulong value, uint alignment)
     {
         Debug.Assert(BitOperations.IsPow2(alignment));

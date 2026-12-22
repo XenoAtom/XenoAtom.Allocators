@@ -26,7 +26,7 @@ namespace XenoAtom.Allocators;
 /// but use a backend allocator to allocate chunks of memory. It is agnostic of the backend allocator (that can allocate memory from RAM or GPU memory...etc.).
 /// </summary>
 /// <remarks>
-/// The minimum alignment is 64 bytes. The memory overhead per allocation request is 32 bytes.
+/// The minimum alignment is 64 bytes. The memory overhead per allocation request is 32 bytes, in managed memory and not in the chunks.
 /// Note that this class is not thread safe and should be guarded by a lock if used in a multi-threaded environment.
 /// The rationale is that this allocator can be used with Thread Local Storage (TLS) buffers that are not shared between threads and don't need locking.
 /// </remarks>
@@ -34,29 +34,27 @@ public sealed unsafe class TlsfAllocator
 {
     private readonly IMemoryChunkAllocator _context;
     private readonly uint _alignment;
-    private UnsafeList<Chunk> _chunks;
-    private UnsafeList<Block[]> _groupedBlocks;
+    private Block[] _blocks; // Grows by doubling its size: get the room first (ReserveBlocks), then the references to the blocks
     private int _blockCount;
     private int _indexToFirstAvailableBlock;
+    private UnsafeList<Chunk> _chunks;
     private BinsDirectory _bins;
 
     // Constants
     private const int BaseBin0Log2 = 10; // The first level bin 0 is for the sizes below 1024 bytes, then there is one first level bin per power of two
     private const int BinCount = 32 - BaseBin0Log2 + 1;
-    private const int SubBinsLog2 = 4; // It means that we have 16 sub-bins - so an ushort per bin for the bitmap
+    private const int SubBinsLog2 = 4; // It means that we have 16 sub-bins
     private const int SubBinCount = 1 << SubBinsLog2;
     private const int TotalBinCount = BinCount * SubBinCount;
     private const int MinAlignment = 1 << (BaseBin0Log2 - SubBinsLog2); // Minimum alignment is 64 bytes
-
-    private const int GroupedBlockCountLog2 = 10; // TODO: Should we make this configurable? (It might not help with optimizations in that case for indexing a block)
-    private const int GroupedBlockCount = 1 << GroupedBlockCountLog2;
-    private const int GroupedBlockMask = GroupedBlockCount - 1;
 
     /// <summary>
     /// Creates a new instance of <see cref="TlsfAllocator"/>.
     /// </summary>
     /// <param name="context">The allocator context.</param>
-    /// <param name="alignment">The requested alignment.</param>
+    /// <param name="alignment">The requested alignment, a power of 2. The minimum is 64 bytes.</param>
+    /// <exception cref="ArgumentNullException">If <paramref name="context"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">If the alignment is not a power of 2.</exception>
     public TlsfAllocator(IMemoryChunkAllocator context, uint alignment) : this(context, new TlsfAllocatorConfig() { Alignment = alignment })
     {
     }
@@ -66,6 +64,7 @@ public sealed unsafe class TlsfAllocator
     /// </summary>
     /// <param name="context">The allocator context.</param>
     /// <param name="config">The configuration of this allocator.</param>
+    /// <exception cref="ArgumentNullException">If <paramref name="context"/> is null.</exception>
     /// <exception cref="InvalidOperationException">If the alignment is not a power of 2.</exception>
     public TlsfAllocator(IMemoryChunkAllocator context, in TlsfAllocatorConfig config)
     {
@@ -80,9 +79,9 @@ public sealed unsafe class TlsfAllocator
         _context = context;
         _alignment = Math.Max(MinAlignment, alignment);
         _chunks = new UnsafeList<Chunk>((int)config.PreAllocatedChunkCount);
-        _groupedBlocks = new UnsafeList<Block[]>();
+        _blocks = config.PreAllocatedAvailableBlockCount == 0 ? [] : new Block[config.PreAllocatedAvailableBlockCount];
         _indexToFirstAvailableBlock = -1;
-        _bins = new BinsDirectory();
+        _bins.Initialize();
     }
 
     /// <summary>
@@ -99,206 +98,236 @@ public sealed unsafe class TlsfAllocator
     /// Allocate a block of memory of the specified size.
     /// </summary>
     /// <param name="size">The requested size</param>
-    /// <returns>An allocation with the requested size rounded up to the alignment of this allocator.</returns>
+    /// <returns>An allocation with the requested size rounded up to the alignment of this allocator. A size of 0 is rounded up to the alignment too.</returns>
     /// <exception cref="OutOfMemoryException">If the allocation failed.</exception>
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public TlsfAllocation Allocate(uint size)
-        => !TryAllocate(new(size), out var allocation) ? throw new OutOfMemoryException($"Failed to allocate a block of size {size}") : allocation;
+    {
+        if (!TryAllocateCore(size, out var allocation))
+        {
+            ThrowOutOfMemory(size);
+        }
+        return allocation;
+    }
 
     /// <summary>
     /// Tries to allocate a block of memory of the specified size.
     /// </summary>
     /// <param name="size">The requested size</param>
-    /// <param name="allocation">An allocation with the requested size rounded up to the alignment of this allocator if the result of this function is <c>true</c>.</param>
+    /// <param name="allocation">An allocation with the requested size rounded up to the alignment of this allocator if the result of this function is <c>true</c>. A size of 0 is rounded up to the alignment too.</param>
     /// <returns><c>true</c> if the allocation was successful; otherwise <c>false</c>.</returns>
-    public bool TryAllocate(MemorySize size, out TlsfAllocation allocation)
+    /// <remarks>
+    /// The allocation fails if the size rounded up to the alignment is not below 4 GB, or if no free block is large enough and the chunk allocator does not provide a chunk that can contain it.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public bool TryAllocate(MemorySize size, out TlsfAllocation allocation) => TryAllocateCore(size.Value, out allocation);
+
+    // Inlined in the two public methods, which are not inlined in their callers: Allocate would otherwise read back the whole allocation just after its fields are written, which is slow
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryAllocateCore(uint size, out TlsfAllocation allocation)
     {
         // We align the size to the alignment (so free blocks are always aligned)
-        var requestedSize = size;
-        size = AlignHelper.AlignUp(size, _alignment);
-        if (size == 0)
+        var alignment = _alignment;
+        var blockSize = (size + alignment - 1) & (0 - alignment);
+        if (blockSize == 0)
         {
-            if (requestedSize != 0)
+            // Either the size is 0, or its rounding is above the maximum
+            if (size != 0) goto Failed;
+            blockSize = alignment;
+        }
+
+        // The blocks of the bin of this size can be smaller than the size, as a bin is for a range of sizes. Only the first one is checked here.
+        ref var blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+        var bin = GetBin(blockSize);
+        var freeBlockIndex = _bins.GetFirstFreeBlockIndexRefAt(bin);
+        if (freeBlockIndex < 0 || GetBlockAt(ref blocks, freeBlockIndex).Size < blockSize)
+        {
+            // Any block of the next bins is large enough
+            var nextBin = _bins.GetNextBin(bin + 1);
+            if (nextBin >= 0)
             {
-                // The size rounded up is above the maximum
-                allocation = default;
-                return false;
+                bin = nextBin;
+                freeBlockIndex = _bins.GetFirstFreeBlockIndexRefAt(bin);
             }
-            size = _alignment;
+            else
+            {
+                freeBlockIndex = FindInBinOrAllocateChunk(blockSize, freeBlockIndex);
+                if (freeBlockIndex < 0) goto Failed;
+                blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+                bin = GetBin(GetBlockAt(ref blocks, freeBlockIndex).Size);
+            }
         }
 
-        var firstLevelIndex = Mapping(size, out int secondLevelIndex);
-
-        // Tries to find a block. The allocation could fail if we don't have a block available and the chunk allocation failed.
-        ref var freeBlock = ref TryFindSuitableBlock(size, ref firstLevelIndex, ref secondLevelIndex, out var freeBlockIndex);
-        if (Unsafe.IsNullRef(ref freeBlock))
+        // From here, the free block is the first one of its bin
+        var usedBlockIndex = freeBlockIndex;
+        if (GetBlockAt(ref blocks, freeBlockIndex).Size != blockSize)
         {
-            allocation = default;
-            return false;
+            // Get the new block before the references, as the array of blocks might grow
+            usedBlockIndex = _indexToFirstAvailableBlock;
+            if (usedBlockIndex >= 0)
+            {
+                _indexToFirstAvailableBlock = GetBlockAt(ref blocks, usedBlockIndex).FreeLink.Next;
+            }
+            else
+            {
+                usedBlockIndex = AddBlock();
+                blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+            }
         }
 
+        ref var freeBlock = ref GetBlockAt(ref blocks, freeBlockIndex);
         ref var chunk = ref _chunks.UnsafeGetRefAt((int)freeBlock.ChunkIndex);
-        chunk.TotalAllocated += size;
-
         var offsetIntoChunk = freeBlock.OffsetIntoChunk;
-        var newFreeBlockSize = freeBlock.Size - size;
-        
-        if (newFreeBlockSize > 0)
+        chunk.TotalAllocated += blockSize;
+        chunk.UsedBlockCount++;
+
+        if (usedBlockIndex != freeBlockIndex)
         {
-            // we need to shrink the block and create a new block used
-            freeBlock.OffsetIntoChunk = offsetIntoChunk + size;
+            // The free block keeps the end of its memory, and a new used block takes the beginning
+            var newFreeBlockSize = freeBlock.Size - blockSize;
+            var previousBlockIndex = freeBlock.PhysicalLink.Previous;
+            freeBlock.OffsetIntoChunk = offsetIntoChunk + blockSize;
             freeBlock.Size = newFreeBlockSize;
+            freeBlock.PhysicalLink.Previous = usedBlockIndex;
 
-            // Create a new block
-            var usedBlockIndex = GetNextAvailableBlockIndex();
-            ref var usedBlock = ref GetOrCreateBlockAt(usedBlockIndex);
-            chunk.UsedBlockCount++;
-            // We need to rebind the free block as we might have allocate a new block with UnsafeGetOrCreate
-            freeBlock = ref GetBlockAt(freeBlockIndex);
-
+            ref var usedBlock = ref GetBlockAt(ref blocks, usedBlockIndex);
             usedBlock.ChunkIndex = freeBlock.ChunkIndex;
             usedBlock.OffsetIntoChunk = offsetIntoChunk;
-            usedBlock.Size = size;
+            usedBlock.Size = blockSize;
             usedBlock.IsUsed = true;
             usedBlock.FreeLink = BlockLinks.Undefined;
-            
-            // Insert the new block in the physical order
+            usedBlock.PhysicalLink.Previous = previousBlockIndex;
             usedBlock.PhysicalLink.Next = freeBlockIndex;
-            usedBlock.PhysicalLink.Previous = freeBlock.PhysicalLink.Previous;
-            
-            if (freeBlock.PhysicalLink.Previous < 0)
+
+            if (previousBlockIndex < 0)
             {
-                // Relink the beginning of the chunk
                 chunk.FirstBlockInPhysicalOrder = usedBlockIndex;
             }
             else
             {
-                ref var previousBlock = ref GetBlockAt(freeBlock.PhysicalLink.Previous);
-                previousBlock.PhysicalLink.Next = usedBlockIndex;
-                Debug.Assert(previousBlock.OffsetIntoChunk + previousBlock.Size == offsetIntoChunk);
-            } 
-
-            Debug.Assert(usedBlock.OffsetIntoChunk + size == freeBlock.OffsetIntoChunk);
-            freeBlock.PhysicalLink.Previous = usedBlockIndex;
-
-            // Move the free block to the new free-list location if necessary
-            var newFirstLevelIndex = Mapping(freeBlock.Size, out var newSecondLevelIndex);
-            if (firstLevelIndex != newFirstLevelIndex || secondLevelIndex != newSecondLevelIndex)
-            {
-                RemoveBlockFromFreeList(ref freeBlock, firstLevelIndex, secondLevelIndex);
-                InsertBlockIntoFreeList(ref freeBlock, freeBlockIndex, newFirstLevelIndex, newSecondLevelIndex);
+                GetBlockAt(ref blocks, previousBlockIndex).PhysicalLink.Next = usedBlockIndex;
             }
 
-            allocation = new TlsfAllocation(new(usedBlockIndex), chunk.Info.Id, (ulong)chunk.Info.BaseAddress + offsetIntoChunk, size);
+            // Move the free block to its new bin if necessary
+            var newBin = GetBin(newFreeBlockSize);
+            if (newBin != bin)
+            {
+                RemoveFirstBlockFromFreeList(ref blocks, ref freeBlock, freeBlockIndex, bin);
+                InsertBlockIntoFreeList(ref blocks, ref freeBlock, freeBlockIndex, newBin);
+            }
         }
         else
         {
-            // If we occupy the block entirely, let's mark it as used
+            // The block is occupied entirely
+            RemoveFirstBlockFromFreeList(ref blocks, ref freeBlock, freeBlockIndex, bin);
             freeBlock.IsUsed = true;
-            freeBlock.Size = size;
-
-            RemoveBlockFromFreeList(ref freeBlock, firstLevelIndex, secondLevelIndex);
-
-            chunk.UsedBlockCount++;
             chunk.FreeBlockCount--;
             Debug.Assert(chunk.FreeBlockCount >= 0);
-
-            allocation = new TlsfAllocation(new(freeBlockIndex), chunk.Info.Id, (ulong)chunk.Info.BaseAddress + offsetIntoChunk, size);
         }
 
+        allocation = new TlsfAllocation(new(usedBlockIndex), chunk.Info.Id, chunk.Info.BaseAddress + offsetIntoChunk, blockSize);
         return true;
+
+    Failed:
+        allocation = default;
+        return false;
     }
 
     /// <summary>
     /// Frees an allocation.
     /// </summary>
     /// <param name="allocationToken">The allocation token to free.</param>
+    /// <exception cref="ArgumentException">If the token is not from this allocator or if it is already freed.</exception>
+    /// <remarks>
+    /// The tokens are reused: freeing a token twice is only detected until another allocation gets the same token.
+    /// </remarks>
     public void Free(TlsfAllocationToken allocationToken)
     {
-        int blockIndex = (int)allocationToken.BlockIndex;
+        int blockIndex = allocationToken.BlockIndex;
         if ((uint)blockIndex >= (uint)_blockCount)
         {
-            throw new ArgumentException($"The block index {blockIndex} is out of range", nameof(allocationToken));
+            ThrowInvalidToken(blockIndex);
         }
-        ref var block = ref GetBlockAt(blockIndex);
+
+        ref var blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+        ref var block = ref GetBlockAt(ref blocks, blockIndex);
         if (!block.IsUsed)
         {
-            throw new ArgumentException($"The block at index {blockIndex} is already free", nameof(allocationToken));
+            ThrowAlreadyFree(blockIndex);
         }
-        block.IsUsed = false;
 
         // Update statistics for the chunk
         ref var chunk = ref _chunks.UnsafeGetRefAt((int)block.ChunkIndex);
-        chunk.TotalAllocated -= block.Size;
+        var size = block.Size;
+        chunk.TotalAllocated -= size;
         chunk.UsedBlockCount--;
-        chunk.FreeBlockCount++;
         Debug.Assert(chunk.UsedBlockCount >= 0);
 
-        // Merge the block with the previous block if possible
         var previousBlockIndex = block.PhysicalLink.Previous;
-        if (previousBlockIndex >= 0)
+        var nextBlockIndex = block.PhysicalLink.Next;
+
+        if (nextBlockIndex >= 0)
         {
-            ref var previousBlock = ref GetBlockAt(previousBlockIndex);
-            if (!previousBlock.IsUsed)
+            ref var nextBlock = ref GetBlockAt(ref blocks, nextBlockIndex);
+            if (!nextBlock.IsUsed)
             {
-                RemoveBlockFromFreeList(ref previousBlock, Mapping(previousBlock.Size, out var previousSecondLevelIndex), previousSecondLevelIndex);
-
-                block.Size += previousBlock.Size;
-                block.OffsetIntoChunk = previousBlock.OffsetIntoChunk;
-
-                var previousPreviousBlockIndex = previousBlock.PhysicalLink.Previous;
-                block.PhysicalLink.Previous = previousPreviousBlockIndex;
-
-                if (previousPreviousBlockIndex < 0)
+                if (previousBlockIndex >= 0 && !GetBlockAt(ref blocks, previousBlockIndex).IsUsed)
                 {
-                    // Relink the beginning of the chunk
-                    chunk.FirstBlockInPhysicalOrder = blockIndex;
+                    // Both neighbors are free: the next block is removed, and the previous one gets everything below
+                    size += nextBlock.Size;
+                    nextBlockIndex = nextBlock.PhysicalLink.Next;
+                    RemoveBlockFromFreeList(ref blocks, ref nextBlock, GetBin(nextBlock.Size));
+                    MarkBlockAsAvailable(ref nextBlock, block.PhysicalLink.Next);
+                    chunk.FreeBlockCount--;
                 }
                 else
                 {
-                    // Link the 2 x previous block to the new block
-                    GetBlockAt(previousPreviousBlockIndex).PhysicalLink.Next = blockIndex;
-                    Debug.Assert(GetBlockAt(previousPreviousBlockIndex).IsUsed);
+                    // The next block grows at its beginning
+                    nextBlock.OffsetIntoChunk = block.OffsetIntoChunk;
+                    nextBlock.PhysicalLink.Previous = previousBlockIndex;
+                    if (previousBlockIndex < 0)
+                    {
+                        chunk.FirstBlockInPhysicalOrder = nextBlockIndex;
+                    }
+                    else
+                    {
+                        GetBlockAt(ref blocks, previousBlockIndex).PhysicalLink.Next = nextBlockIndex;
+                    }
+                    MarkBlockAsAvailable(ref block, blockIndex);
+                    GrowFreeBlock(ref blocks, ref nextBlock, nextBlockIndex, size);
+                    return;
                 }
-
-                chunk.FreeBlockCount--;
-                Debug.Assert(chunk.FreeBlockCount >= 0);
-                MarkBlockAsAvailable(ref previousBlock, previousBlockIndex);
             }
         }
 
-        // Merge the block with the next block if possible
-        var nextBlockIndex = block.PhysicalLink.Next;
-        if (nextBlockIndex >= 0)
+        if (previousBlockIndex >= 0)
         {
-            ref var nextBlock = ref GetBlockAt(nextBlockIndex);
-            if (!nextBlock.IsUsed)
+            ref var previousBlock = ref GetBlockAt(ref blocks, previousBlockIndex);
+            if (!previousBlock.IsUsed)
             {
-                RemoveBlockFromFreeList(ref nextBlock, Mapping(nextBlock.Size, out var nextSecondLevelIndex), nextSecondLevelIndex);
-                block.Size += nextBlock.Size;
-                var nextNextBlockIndex = nextBlock.PhysicalLink.Next;
-                block.PhysicalLink.Next = nextNextBlockIndex;
-
-                if (nextNextBlockIndex >= 0)
+                // The previous block grows at its end
+                previousBlock.PhysicalLink.Next = nextBlockIndex;
+                if (nextBlockIndex >= 0)
                 {
-                    // Link the block to the 2 x next block
-                    GetBlockAt(nextNextBlockIndex).PhysicalLink.Previous = blockIndex;
-                    Debug.Assert(GetBlockAt(nextNextBlockIndex).IsUsed);
+                    GetBlockAt(ref blocks, nextBlockIndex).PhysicalLink.Previous = previousBlockIndex;
                 }
-
-                chunk.FreeBlockCount--;
-                Debug.Assert(chunk.FreeBlockCount >= 0);
-                MarkBlockAsAvailable(ref nextBlock, nextBlockIndex);
+                MarkBlockAsAvailable(ref block, blockIndex);
+                GrowFreeBlock(ref blocks, ref previousBlock, previousBlockIndex, size);
+                return;
             }
         }
 
-        // Insert the block into the free list
-        var firstLevelIndex = Mapping(block.Size, out var secondLevelIndex);
-        InsertBlockIntoFreeList(ref block, blockIndex, firstLevelIndex, secondLevelIndex);
+        block.IsUsed = false;
+        chunk.FreeBlockCount++;
+        InsertBlockIntoFreeList(ref blocks, ref block, blockIndex, GetBin(size));
     }
 
     /// <summary>
     /// Free all the chunks allocated by this allocator and reset all the internal state.
     /// </summary>
+    /// <remarks>
+    /// If <see cref="IMemoryChunkAllocator.FreeChunk"/> throws an exception, the other chunks are still freed, then the first exception is thrown.
+    /// </remarks>
     public void Reset()
     {
         ExceptionDispatchInfo? exception = null;
@@ -368,19 +397,19 @@ public sealed unsafe class TlsfAllocator
             {
                 if (!hasBins)
                 {
-                    buffer.AppendLine($"Bins: 0b{ToBin(_bins.FirstLevelBitmap)}");
+                    buffer.AppendLine($"Bins: 0b{ToBin(_bins.GetFirstLevelBitmap())}");
                     buffer.AppendLine($"--------{new('-', 32)}");
                 }
 
                 buffer.AppendLine($"Bin L1 ({i}): [0x{firstLevelBinSizeStart:x}, 0x{firstLevelBinSizeEnd - 1:x}[ -> Mask: 0b{ToBin(mask2)}");
                 for (int j = 0; j < SubBinCount; j++)
                 {
-                    if (_bins.IsSecondLevelBitSet(i, j))
+                    if ((mask2 & (1 << j)) != 0)
                     {
                         var secondLevelBinSizeStart = firstLevelBinSizeStart + (uint)j * sizeOfSecondLevelBin;
                         var secondLevelBinSizeEnd = secondLevelBinSizeStart + sizeOfSecondLevelBin;
 
-                        buffer.AppendLine($"  Bin L2 ({j}): [0x{secondLevelBinSizeStart:x}, 0x{secondLevelBinSizeEnd - 1:x}[ -> FirstFreeBlock: {_bins.GetFirstFreeBlockIndexRefAt(i, j)}");
+                        buffer.AppendLine($"  Bin L2 ({j}): [0x{secondLevelBinSizeStart:x}, 0x{secondLevelBinSizeEnd - 1:x}[ -> FirstFreeBlock: {_bins.GetFirstFreeBlockIndexRefAt(i * SubBinCount + j)}");
                     }
                 }
 
@@ -470,25 +499,52 @@ public sealed unsafe class TlsfAllocator
         }
     }
 
+    [DoesNotReturn]
+    private static void ThrowOutOfMemory(uint size) => throw new OutOfMemoryException($"Failed to allocate a block of size {size}");
+
+    [DoesNotReturn]
+    private static void ThrowInvalidToken(int blockIndex) => throw new ArgumentException($"The block index {blockIndex} is out of range", "allocationToken");
+
+    [DoesNotReturn]
+    private static void ThrowAlreadyFree(int blockIndex) => throw new ArgumentException($"The block at index {blockIndex} is already free", "allocationToken");
+
     private int GetNextAvailableBlockIndex()
     {
         var index = _indexToFirstAvailableBlock;
         if (index < 0)
         {
-            index = _blockCount; // next index
+            return AddBlock();
         }
-        else
-        {
-            _indexToFirstAvailableBlock = GetBlockAt(index).FreeLink.Next;
-        }
+        _indexToFirstAvailableBlock = GetBlockAt(index).FreeLink.Next;
         return index;
+    }
+
+    /// <summary>
+    /// Adds a block at the end of the array. The references to the blocks are no longer valid after this call.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int AddBlock()
+    {
+        ReserveBlocks(1);
+        return _blockCount++;
+    }
+    /// <summary>
+    /// Makes sure that the array can contain more blocks. The references to the blocks are no longer valid after this call.
+    /// </summary>
+    private void ReserveBlocks(int count)
+    {
+        var length = (uint)_blocks.Length;
+        var minLength = (uint)(_blockCount + count);
+        if (minLength > length)
+        {
+            Array.Resize(ref _blocks, (int)Math.Max(minLength, Math.Min(Math.Max(length * 2, 16), (uint)Array.MaxLength)));
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void MarkBlockAsAvailable(ref Block block, int blockIndex)
     {
         block.IsAvailable = true;
-        block.FreeLink = BlockLinks.Undefined;
         block.FreeLink.Next = _indexToFirstAvailableBlock;
         _indexToFirstAvailableBlock = blockIndex;
     }
@@ -497,193 +553,162 @@ public sealed unsafe class TlsfAllocator
     private ref Block GetBlockAt(int index)
     {
         Debug.Assert(index >= 0 && index < _blockCount);
-
-        var groupIndex = index >> GroupedBlockCountLog2;
-        var blocks = _groupedBlocks.UnsafeGetRefAt(groupIndex);
-        var localIndex = index & GroupedBlockMask;
-        return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(blocks), localIndex);
+        return ref GetBlockAt(ref MemoryMarshal.GetArrayDataReference(_blocks), index);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private ref Block GetOrCreateBlockAt(int index)
+    private static ref Block GetBlockAt(ref Block blocks, int index) => ref Unsafe.Add(ref blocks, (nint)(uint)index);
+
+    /// <summary>
+    /// Adds the size of a freed neighbor to a free block, and moves it to its new bin if necessary.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void GrowFreeBlock(ref Block blocks, ref Block block, int blockIndex, uint size)
     {
-        var groupIndex = index >> GroupedBlockCountLog2;
-
-        while (groupIndex >= _groupedBlocks.Count)
+        var bin = GetBin(block.Size);
+        size += block.Size;
+        block.Size = size;
+        var newBin = GetBin(size);
+        if (newBin != bin)
         {
-            _groupedBlocks.Add(new Block[GroupedBlockCount]);
+            RemoveBlockFromFreeList(ref blocks, ref block, bin);
+            InsertBlockIntoFreeList(ref blocks, ref block, blockIndex, newBin);
         }
-
-        if (index >= _blockCount)
-        {
-            _blockCount = index + 1;
-        }
-
-        var blocks = _groupedBlocks.UnsafeGetRefAt(groupIndex);
-        var localIndex = index & GroupedBlockMask;
-        return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(blocks), localIndex);
     }
 
-    private void RemoveBlockFromFreeList(ref Block block, int firstLevelIndex, int secondLevelIndex)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void RemoveFirstBlockFromFreeList(ref Block blocks, ref Block block, int blockIndex, int bin)
+    {
+        Debug.Assert(_bins.GetFirstFreeBlockIndexRefAt(bin) == blockIndex);
+        var nextBlockIndex = block.FreeLink.Next;
+        _bins.GetFirstFreeBlockIndexRefAt(bin) = nextBlockIndex;
+        if (nextBlockIndex >= 0)
+        {
+            GetBlockAt(ref blocks, nextBlockIndex).FreeLink.Previous = -1;
+        }
+        else
+        {
+            _bins.ClearBit(bin);
+        }
+    }
+
+    private void RemoveBlockFromFreeList(ref Block blocks, ref Block block, int bin)
     {
         var previousBlockIndex = block.FreeLink.Previous;
         var nextBlockIndex = block.FreeLink.Next;
 
-        if (previousBlockIndex < 0)
-        {
-            // If this block is the first block in the free list, we need to update the first free block index
-            _bins.GetFirstFreeBlockIndexRefAt(firstLevelIndex, secondLevelIndex) = nextBlockIndex;
-        }
-        else
-        {
-            // Otherwise, we need to update the previous block next link to the next block
-            ref var previousBlock = ref GetBlockAt(previousBlockIndex);
-            previousBlock.FreeLink.Next = nextBlockIndex;
-        }
-
         if (nextBlockIndex >= 0)
         {
-            // If this block is not the last block in the free list, we need to update the next block previous link to the previous block
-            ref var nextBlock = ref GetBlockAt(nextBlockIndex);
-            nextBlock.FreeLink.Previous = previousBlockIndex;
+            GetBlockAt(ref blocks, nextBlockIndex).FreeLink.Previous = previousBlockIndex;
+        }
+
+        if (previousBlockIndex >= 0)
+        {
+            GetBlockAt(ref blocks, previousBlockIndex).FreeLink.Next = nextBlockIndex;
         }
         else
         {
-            // Clear bitmap if necessary
-            if (previousBlockIndex < 0 && _bins.ClearSecondLevelBit(firstLevelIndex, secondLevelIndex))
+            // This block is the first of its free list
+            _bins.GetFirstFreeBlockIndexRefAt(bin) = nextBlockIndex;
+            if (nextBlockIndex < 0)
             {
-                // If a second level is empty, we need to clear the first level bit
-                _bins.ClearFirstLevelBit(firstLevelIndex);
+                _bins.ClearBit(bin);
             }
         }
     }
 
-    private void InsertBlockIntoFreeList(ref Block block, int blockIndex, int firstLevelIndex, int secondLevelIndex)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void InsertBlockIntoFreeList(ref Block blocks, ref Block block, int blockIndex, int bin)
     {
-        _bins.SetFirstLevelBit(firstLevelIndex);
-        _bins.SetSecondLevelBit(firstLevelIndex, secondLevelIndex);
-
-        ref var firstFreeIndex = ref _bins.GetFirstFreeBlockIndexRefAt(firstLevelIndex, secondLevelIndex);
-
-        if (firstFreeIndex < 0)
+        ref var firstFreeBlockIndex = ref _bins.GetFirstFreeBlockIndexRefAt(bin);
+        var nextBlockIndex = firstFreeBlockIndex;
+        firstFreeBlockIndex = blockIndex;
+        block.FreeLink.Previous = -1;
+        block.FreeLink.Next = nextBlockIndex;
+        if (nextBlockIndex >= 0)
         {
-            block.FreeLink = BlockLinks.Undefined;
+            GetBlockAt(ref blocks, nextBlockIndex).FreeLink.Previous = blockIndex;
         }
         else
         {
-            ref var previousBlock = ref GetBlockAt(firstFreeIndex);
-            block.FreeLink.Previous = -1;
-            block.FreeLink.Next = firstFreeIndex;
-            Debug.Assert(previousBlock.FreeLink.Previous < 0);
-            previousBlock.FreeLink.Previous = blockIndex;
+            _bins.SetBit(bin);
         }
-        firstFreeIndex = blockIndex;
     }
 
-    private ref Block TryFindSuitableBlock(uint size, ref int firstLevelIndex, ref int secondLevelIndex, out int blockIndex)
+    /// <summary>
+    /// Finds a free block when the bins above the bin of the size are empty.
+    /// </summary>
+    /// <param name="size">The size of the block, aligned.</param>
+    /// <param name="blockIndex">The first free block of the bin of this size, or -1.</param>
+    /// <returns>The index of a free block, which is the first of its bin, or -1 if there is no memory.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int FindInBinOrAllocateChunk(uint size, int blockIndex)
     {
-        // The blocks of the bin of this size can be smaller than the size, as a bin is for a range of sizes. Only the first one is checked here.
-        var firstBlockIndex = _bins.GetFirstFreeBlockIndexRefAt(firstLevelIndex, secondLevelIndex);
-        if (firstBlockIndex >= 0)
-        {
-            ref var block = ref GetBlockAt(firstBlockIndex);
-            if (block.Size >= size)
-            {
-                blockIndex = firstBlockIndex;
-                return ref block;
-            }
-        }
-
-        // Any block of the next bins is large enough
-        var nextFirstLevelIndex = firstLevelIndex;
-        var nextSecondLevelIndex = _bins.GetSecondLevelIndexAvailableAt(nextFirstLevelIndex, secondLevelIndex + 1);
-        if (nextSecondLevelIndex < 0)
-        {
-            nextFirstLevelIndex = _bins.GetFirstLevelIndexAvailableAt(firstLevelIndex + 1);
-            if (nextFirstLevelIndex >= 0)
-            {
-                nextSecondLevelIndex = _bins.GetSecondLevelIndexAvailableAt(nextFirstLevelIndex, 0);
-            }
-        }
-
-        if (nextSecondLevelIndex >= 0)
-        {
-            firstLevelIndex = nextFirstLevelIndex;
-            secondLevelIndex = nextSecondLevelIndex;
-            blockIndex = _bins.GetFirstFreeBlockIndexRefAt(firstLevelIndex, secondLevelIndex);
-            return ref GetBlockAt(blockIndex);
-        }
-
         // Before asking for a new chunk, check the other blocks of the bin of this size
-        while (firstBlockIndex >= 0)
+        ref var blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+        while (blockIndex >= 0)
         {
-            ref var block = ref GetBlockAt(firstBlockIndex);
+            ref var block = ref GetBlockAt(ref blocks, blockIndex);
             if (block.Size >= size)
             {
-                blockIndex = firstBlockIndex;
-                return ref block;
+                var bin = GetBin(size);
+                RemoveBlockFromFreeList(ref blocks, ref block, bin);
+                InsertBlockIntoFreeList(ref blocks, ref block, blockIndex, bin);
+                return blockIndex;
             }
-            firstBlockIndex = block.FreeLink.Next;
+            blockIndex = block.FreeLink.Next;
         }
 
-        return ref TryAllocateChunk(size, out firstLevelIndex, out secondLevelIndex, out blockIndex);
+        return AllocateChunk(size);
     }
 
-    private ref Block TryAllocateChunk(uint size, out int firstLevelIndex, out int secondLevelIndex, out int blockIndex)
+    private int AllocateChunk(uint size)
     {
-        firstLevelIndex = -1;
-        secondLevelIndex = -1;
-        blockIndex = -1;
+        // Get the room for the chunk and its block first, so that nothing can fail once the chunk is allocated
+        _chunks.Capacity = _chunks.Count + 1;
+        ReserveBlocks(1);
 
         var minSize = size;
-        MemoryChunk localChunk;
+        MemoryChunk chunk;
         uint offset;
         uint freeSize;
         while (true)
         {
-            if (!_context.TryAllocateChunk(new(minSize), out localChunk))
+            if (!_context.TryAllocateChunk(minSize, out chunk))
             {
-                return ref Unsafe.NullRef<Block>();
+                return -1;
             }
 
             // We align the start and the size of the block to the alignment (so free blocks are always aligned)
-            offset = AlignHelper.AlignUpOffset(localChunk.BaseAddress, _alignment);
-            freeSize = localChunk.Size > offset ? (localChunk.Size - offset) & ~(_alignment - 1) : 0;
+            offset = AlignHelper.AlignUpOffset(chunk.BaseAddress, _alignment);
+            freeSize = chunk.Size > offset ? (chunk.Size - offset) & (0 - _alignment) : 0;
             if (freeSize >= size)
             {
                 break;
             }
 
             // The chunk can't contain the block. If this is because its address is not aligned, ask once for the room that the alignment needs.
-            _context.FreeChunk(localChunk.Id);
+            _context.FreeChunk(chunk.Id);
             if (offset == 0 || minSize != size)
             {
-                return ref Unsafe.NullRef<Block>();
+                return -1;
             }
             minSize = size + (_alignment - 1);
         }
 
-        int chunkIndex = _chunks.Count;
-        ref var chunkEntry = ref _chunks.UnsafeGetOrCreate(chunkIndex);
-        chunkEntry = default;
-
-        ref var chunk = ref chunkEntry.Info;
-        blockIndex = GetNextAvailableBlockIndex();
-        chunkEntry.FreeBlockCount++;
-        chunkEntry.FirstBlockInPhysicalOrder = blockIndex;
-        chunk = localChunk;
-
-        ref var block = ref GetOrCreateBlockAt(blockIndex);
+        var chunkIndex = _chunks.Count;
+        var blockIndex = GetNextAvailableBlockIndex();
+        ref var blocks = ref MemoryMarshal.GetArrayDataReference(_blocks);
+        ref var block = ref GetBlockAt(ref blocks, blockIndex);
         block.ChunkIndex = (uint)chunkIndex;
         block.OffsetIntoChunk = offset;
         block.Size = freeSize;
         block.IsUsed = false;
-        block.FreeLink = BlockLinks.Undefined;
         block.PhysicalLink = BlockLinks.Undefined;
+        InsertBlockIntoFreeList(ref blocks, ref block, blockIndex, GetBin(freeSize));
 
-        firstLevelIndex = Mapping(freeSize, out secondLevelIndex);
-        InsertBlockIntoFreeList(ref block, blockIndex, firstLevelIndex, secondLevelIndex);
-        return ref block;
+        _chunks.Add(new Chunk { Info = chunk, FreeBlockCount = 1, FirstBlockInPhysicalOrder = blockIndex });
+        return blockIndex;
     }
 
     /// <summary>
@@ -692,87 +717,100 @@ public sealed unsafe class TlsfAllocator
     /// <param name="size">The size of a block.</param>
     /// <param name="secondLevelIndex">The index of the second level: one of the 16 parts of equal size of the first level.</param>
     /// <returns>The index of the first level: 0 for the sizes below 1024 bytes, then one per power of two (1 for 1024 to 2047, 2 for 2048 to 4095...).</returns>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Mapping(uint size, out int secondLevelIndex)
     {
-        // The first two levels have the same size (1024 bytes), so the size of their second level bins is the same
-        var log2 = BitOperations.Log2(size | (1U << BaseBin0Log2));
-        var bin = ((log2 - BaseBin0Log2) << SubBinsLog2) + (int)(size >> (log2 - SubBinsLog2));
+        var bin = GetBin(size);
         secondLevelIndex = bin & (SubBinCount - 1);
         return bin >> SubBinsLog2;
     }
+
+    /// <summary>
+    /// Gets the index of the bin of a size, all levels together (first level * 16 + second level).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int GetBin(uint size)
+    {
+        // The first two levels have the same size (1024 bytes), so the size of their second level bins is the same
+        var log2 = BitOperations.Log2(size | (1U << BaseBin0Log2));
+        return ((log2 - BaseBin0Log2) << SubBinsLog2) + (int)(size >> (log2 - SubBinsLog2));
+    }
+
+    /// <summary>
+    /// The first free block of each bin, and a bitmap of the bins that are not empty. A word of the bitmap covers 4 first level bins.
+    /// </summary>
     private struct BinsDirectory
     {
-        private uint _firstLevelBitmap;
-        private fixed ushort _secondLevelBitmap[BinCount];
+        private const int WordCount = (TotalBinCount + 63) / 64;
+
+        private uint _wordBitmap; // The words of the bitmap that are not 0
+        private fixed ulong _bitmap[WordCount];
         private fixed int _firstFreeBlockIndices[TotalBinCount];
 
-        public uint FirstLevelBitmap => _firstLevelBitmap;
-
-        public ushort GetSecondLevelBitmap(int index) => _secondLevelBitmap[index];
-        
-        public BinsDirectory()
+        /// <summary>
+        /// Gets the bitmap of the first level bins that are not empty.
+        /// </summary>
+        public uint GetFirstLevelBitmap()
         {
-            Initialize();
+            uint bitmap = 0;
+            for (int i = 0; i < BinCount; i++)
+            {
+                if (GetSecondLevelBitmap(i) != 0) bitmap |= 1U << i;
+            }
+            return bitmap;
         }
 
-        public void Initialize()
+        /// <summary>
+        /// Gets the bitmap of the second level bins that are not empty.
+        /// </summary>
+        public ushort GetSecondLevelBitmap(int firstLevelIndex) => (ushort)(_bitmap[firstLevelIndex >> 2] >> ((firstLevelIndex & 3) * SubBinCount));
+
+        public void Initialize() => MemoryMarshal.CreateSpan(ref _firstFreeBlockIndices[0], TotalBinCount).Fill(-1);
+
+        /// <summary>
+        /// Gets the first bin that is not empty from the specified bin, or -1.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int GetNextBin(int bin)
         {
-            for (int i = 0; i < TotalBinCount; i++)
+            Debug.Assert(bin >= 0 && bin <= TotalBinCount);
+            var wordIndex = bin >> 6;
+            var word = _bitmap[wordIndex] & (ulong.MaxValue << bin);
+            if (word == 0)
             {
-                _firstFreeBlockIndices[i] = -1;
+                var words = _wordBitmap & (uint.MaxValue << 1 << wordIndex);
+                if (words == 0)
+                {
+                    return -1;
+                }
+                wordIndex = BitOperations.TrailingZeroCount(words);
+                word = _bitmap[wordIndex];
+            }
+            return (wordIndex << 6) + BitOperations.TrailingZeroCount(word);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void SetBit(int bin)
+        {
+            _bitmap[bin >> 6] |= 1UL << bin;
+            _wordBitmap |= 1U << (bin >> 6);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ClearBit(int bin)
+        {
+            var word = _bitmap[bin >> 6] & ~(1UL << bin);
+            _bitmap[bin >> 6] = word;
+            if (word == 0)
+            {
+                _wordBitmap &= ~(1U << (bin >> 6));
             }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool IsFirstLevelBitSet(int index)
-            => (_firstLevelBitmap & (1 << index)) != 0;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int GetFirstLevelIndexAvailableAt(int firstLevelIndex)
+        public ref int GetFirstFreeBlockIndexRefAt(int bin)
         {
-            var mask = _firstLevelBitmap >> firstLevelIndex;
-            return mask == 0 ? -1 : firstLevelIndex + BitOperations.TrailingZeroCount(mask);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void SetFirstLevelBit(int index)
-            => _firstLevelBitmap |= 1U << index;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void ClearFirstLevelBit(int index)
-            => _firstLevelBitmap &= ~(1U << index);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool ClearSecondLevelBit(int firstLevelIndex, int secondLevelIndex)
-        {
-            ref ushort secondLevel = ref _secondLevelBitmap[firstLevelIndex];
-            var level = secondLevel & (ushort)~(1 << secondLevelIndex);
-            secondLevel = (ushort)level;
-            return level == 0;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool IsSecondLevelBitSet(int firstLevelIndex, int secondLevelIndex)
-            => (_secondLevelBitmap[firstLevelIndex] & (1 << secondLevelIndex)) != 0;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void SetSecondLevelBit(int firstLevelIndex, int secondLevelIndex)
-            => _secondLevelBitmap[firstLevelIndex] |= (ushort)(1 << secondLevelIndex);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int GetSecondLevelIndexAvailableAt(int firstLevelIndex, int secondLevelIndex)
-        {
-            var mask = _secondLevelBitmap[firstLevelIndex] >> secondLevelIndex;
-            return mask == 0 ? -1 : secondLevelIndex + BitOperations.TrailingZeroCount(mask);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public ref int GetFirstFreeBlockIndexRefAt(int firstLevelIndex, int secondLevelIndex)
-        {
-            Debug.Assert(firstLevelIndex >= 0 && firstLevelIndex < BinCount);
-            Debug.Assert(secondLevelIndex >= 0 && secondLevelIndex < SubBinCount);
-            return ref Unsafe.Add(ref _firstFreeBlockIndices[0], firstLevelIndex * SubBinCount + secondLevelIndex);
+            Debug.Assert(bin >= 0 && bin < TotalBinCount);
+            return ref Unsafe.Add(ref _firstFreeBlockIndices[0], (nint)(uint)bin);
         }
     }
 
@@ -780,7 +818,7 @@ public sealed unsafe class TlsfAllocator
     /// This defines a block in the TLSF allocator that is either used or free.
     /// </summary>
     /// <remarks>
-    /// This structure is 32 bytes (6 x sizeof(uint))
+    /// This structure is 32 bytes (8 x sizeof(uint))
     /// </remarks>
     [DebuggerDisplay("{ToDebuggerDisplay(),nq}")]
     private struct Block

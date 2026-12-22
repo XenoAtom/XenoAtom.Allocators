@@ -15,12 +15,16 @@ public readonly record struct TlsfAllocatorConfig()
     public uint Alignment { get; init; } = 64;
 
     /// <summary>
-    /// Gets or sets the number of chunks that we might allocate.
+    /// Gets or sets the number of chunks that can be allocated before the internal array of chunks has to grow.
     /// </summary>
     public uint PreAllocatedChunkCount { get; init; } = 4;
 
     /// <summary>
-    /// Gets or sets the number of available blocks that we might allocate.
+    /// Gets or sets the number of blocks that can be used before the internal array of blocks has to grow.
     /// </summary>
+    /// <remarks>
+    /// There is one block per allocation and per free range of memory, and a block takes 32 bytes of managed memory. The array doubles its size when it is full:
+    /// set this value to the expected maximum to avoid the copy.
+    /// </remarks>
     public uint PreAllocatedAvailableBlockCount { get; init; } = 16;
 }
