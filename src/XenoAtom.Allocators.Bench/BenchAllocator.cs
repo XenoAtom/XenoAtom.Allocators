@@ -15,7 +15,7 @@ public class BenchAllocator
     private TlsfAllocator? _tlsfAllocator;
     private UnsafeList<TlsfAllocationToken> _tlsfLocalList = new();
     private UnsafeList<nint> _libcLocalList = new();
-    private Random _random = new Random();
+    private readonly uint[] _sizes = new uint[AllocationCount];
 
     private static int[] AllocSizes = [64, 96, 150, 200, 400, 1024, 4096];
     
@@ -24,19 +24,20 @@ public class BenchAllocator
     [GlobalSetup]
     public void Setup()
     {
-        _random = new Random(42);
-        Console.WriteLine("Setup");
+        // Computed before, as the random generator takes as much time as the allocator
+        var random = new Random(42);
+        for (int i = 0; i < _sizes.Length; i++)
+        {
+            _sizes[i] = (uint)AllocSizes[random.Next(AllocSizes.Length)];
+        }
         _tlsfAllocator = new TlsfAllocator(_instance, 64);
     }
 
     [GlobalCleanup]
     public void Cleanup()
     {
-        Console.WriteLine("Cleanup");
         _tlsfAllocator!.Reset();
     }
-
-    private uint GetNextRandomSize() => (uint)AllocSizes[_random.Next(AllocSizes.Length)];
 
     [Benchmark]
     public void Tlsf()
@@ -46,7 +47,7 @@ public class BenchAllocator
 
         for (int i = 0; i < AllocationCount; i++)
         {
-            var allocate = _tlsfAllocator!.Allocate(GetNextRandomSize());
+            var allocate = _tlsfAllocator!.Allocate(_sizes[i]);
             localList.Add(allocate);
         }
 
@@ -64,7 +65,7 @@ public class BenchAllocator
 
         for (int i = 0; i < AllocationCount; i++)
         {
-            var allocate = NativeMemory.AlignedAlloc(GetNextRandomSize(), 64);
+            var allocate = NativeMemory.AlignedAlloc(_sizes[i], 64);
             localList.Add((nint)allocate);
         }
 
