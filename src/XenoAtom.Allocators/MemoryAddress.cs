@@ -9,6 +9,7 @@ namespace XenoAtom.Allocators;
 /// <summary>
 /// Represents a memory address. The address is always 64 bits to support any architecture.
 /// </summary>
+/// <param name="Value">The address.</param>
 public readonly record struct MemoryAddress(ulong Value)
 {
     /// <summary>

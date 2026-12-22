@@ -34,26 +34,35 @@ public readonly struct TlsfAllocationToken : IEquatable<TlsfAllocationToken>
     /// <inheritdoc />
     public override string ToString() => $"TlsfAllocationToken({BlockIndex})";
 
+    /// <inheritdoc />
     public bool Equals(TlsfAllocationToken other)
     {
         return _blockIndex == other._blockIndex;
     }
 
+    /// <inheritdoc />
     public override bool Equals(object? obj)
     {
         return obj is TlsfAllocationToken other && Equals(other);
     }
 
+    /// <inheritdoc />
     public override int GetHashCode()
     {
         return _blockIndex;
     }
 
+    /// <summary>
+    /// Checks if two tokens are equal.
+    /// </summary>
     public static bool operator ==(TlsfAllocationToken left, TlsfAllocationToken right)
     {
         return left.Equals(right);
     }
 
+    /// <summary>
+    /// Checks if two tokens are different.
+    /// </summary>
     public static bool operator !=(TlsfAllocationToken left, TlsfAllocationToken right)
     {
         return !left.Equals(right);

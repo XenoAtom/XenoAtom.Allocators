@@ -9,6 +9,7 @@ namespace XenoAtom.Allocators;
 /// <summary>
 /// Represents a memory size with a 32 bits unsigned integer (maximum 4GB).
 /// </summary>
+/// <param name="Value">The size in bytes.</param>
 public readonly record struct MemorySize(uint Value)
 {
     /// <summary>

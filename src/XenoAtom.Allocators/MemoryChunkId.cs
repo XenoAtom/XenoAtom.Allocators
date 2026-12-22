@@ -9,6 +9,7 @@ namespace XenoAtom.Allocators;
 /// <summary>
 /// Represents a memory chunk identifier.
 /// </summary>
+/// <param name="Value">The identifier, chosen by the <see cref="IMemoryChunkAllocator"/>.</param>
 public readonly record struct MemoryChunkId(ulong Value)
 {
     /// <summary>

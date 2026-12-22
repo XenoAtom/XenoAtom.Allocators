@@ -7,6 +7,11 @@
     <!-- Enable AOT analyzers -->
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
     <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+
+    <!-- Checks the binary compatibility with the last package when packing -->
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <PackageValidationBaselineVersion>3.2.1</PackageValidationBaselineVersion>
   </PropertyGroup>
 
   <PropertyGroup>
